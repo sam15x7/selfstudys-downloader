@@ -1,25 +1,44 @@
-# 📚 SelfStudys PDF Downloader (Custom UI)
+# 📚 SelfStudys PDF Downloader
 
-A customized browser script that completely bypasses the restrictive Adobe Embed and Flipbook viewers on selfstudys.com. It extracts the hidden files, automatically names them correctly, and injects a sleek, animated download dock right onto your screen. 
+A browser userscript that gets past the Adobe Embed and Flipbook viewers on selfstudys.com, saves the real PDF with its proper name, and adds an animated download dock to the page.
 
-## 🛠️ How to Install (Takes 30 Seconds)
+**Version 2.0 adds batch downloads:** tick as many papers as you want, then save them as one ZIP or as separate files, in **HD** (the original file) or **Normal** (a smaller compressed copy).
 
-You don't need to know how to code to use this. Just follow these steps:
+The project page lives in `index.html` (it works as a GitHub Pages site).
 
-### Step 1: Install the Tampermonkey Extension
-Tampermonkey is a safe, standard browser extension that allows custom scripts to run. Click the link for your browser to install it:
-* 🌐 **[Chrome / Brave / Edge](https://chrome.google.com/webstore/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo)**
-* 🦊 **[Firefox](https://addons.mozilla.org/en-US/firefox/addon/tampermonkey/)**
-* 🍎 **[Safari](https://apps.apple.com/us/app/tampermonkey/id1482490089)**
-* 📱 **Android:** Download **[Kiwi Browser](https://play.google.com/store/apps/details?id=com.kiwibrowser.browser)** (which supports Chrome extensions), then use the Chrome link above.
+## ✨ Features
 
-### Step 2: Install the Script
-Once Tampermonkey is added to your browser:
-1. **[👉 CLICK HERE TO INSTALL THE SCRIPT 👈](https://raw.githubusercontent.com/sam15x7/YOUR-REPO-NAME/main/selfstudys-downloader.user.js)** *(Note: Replace "YOUR-REPO-NAME" in this link with your actual repository name before saving!)*
-2. A new tab will open showing the Tampermonkey dashboard.
-3. Click the big **Install** button.
+- **One-click download** of the paper you're viewing, named after its real title.
+- **Select multiple**: adds a checkbox next to every paper link on a listing page, plus a panel with the same list, a filter box and select-all.
+- **ZIP or Files**: get everything in one archive named after the page, or each PDF on its own.
+- **HD or Normal**:
+  - *HD* saves the original file, untouched.
+  - *Normal* redraws each page at about 100 DPI as a JPEG, so scanned papers often shrink several times over (a 3-page, 9.8 MB scan came out at 0.8 MB in testing). Text in a Normal copy can't be selected. If the copy would be larger than the original, the original is kept.
+- Per-file progress, cancel at any time, and failed files stay ticked so you can retry them.
+- Your Quality and Save-as choices are remembered.
+- Everything runs in your browser. The ZIP and Normal copies are made on your device.
 
-### Step 3: Download Your Papers!
-1. Go to any paper on [selfstudys.com](https://www.selfstudys.com/).
-2. Look at the bottom right corner of your screen. 
-3. Click the animated **Download** button on the new frosted-glass dock. The paper will instantly save to your computer with its correct title!
+## 🛠️ How to install
+
+### Step 1: Install Tampermonkey
+* 🌐 **[Chrome / Brave](https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo)**
+* 🟦 **[Microsoft Edge](https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd)**
+* 🦊 **[Firefox (desktop and Android)](https://addons.mozilla.org/firefox/addon/tampermonkey/)**
+* 🍎 **[Safari](https://apps.apple.com/app/tampermonkey/id1482490089)**
+
+> On Chrome and Edge, open Tampermonkey's extension details page and turn on **Allow user scripts**, or the script won't run.
+
+### Step 2: Install the script
+1. **[👉 Click here to install the script 👈](https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js)**
+2. Tampermonkey opens a tab showing the script. Press **Install**.
+
+Updates are picked up automatically.
+
+### Step 3: Download your papers
+- **One paper:** open it on [selfstudys.com](https://www.selfstudys.com/) and press the animated **Download** button in the bottom-right corner.
+- **Many papers:** open a page that lists papers or chapters and press **Select multiple**. Tick papers using the checkboxes next to the links or in the panel, choose **HD / Normal** and **ZIP / Files**, then press **Download**.
+
+> If you choose **Files**, your browser may ask whether the site can download several files. Allow it, or use **ZIP** instead.
+
+## ⚠️ Note
+For personal study only. Please don't re-upload or sell downloaded material. Not affiliated with selfstudys.com.
