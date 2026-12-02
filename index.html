@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SelfStudys Downloader: save papers from selfstudys.com, one or many at a time</title>
-<meta name="description" content="A free Tampermonkey userscript that saves PDFs from selfstudys.com with their real names. Tick several papers and get them as one ZIP or separate files, in HD or a smaller Normal copy.">
+<meta name="description" content="A free Tampermonkey userscript that saves PDFs from selfstudys.com with their real names. Tick several papers and get them as one ZIP or separate files, in the HD or Normal version.">
 <meta name="theme-color" content="#fff6f8">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -317,8 +317,8 @@
       <div class="sheet-opts">
         <fieldset>
           <legend>Quality</legend>
-          <label class="opt"><input class="bubble-input" type="radio" name="quality" value="hd" checked><span class="bubble">A</span><span>HD<small>The original file</small></span></label>
-          <label class="opt"><input class="bubble-input" type="radio" name="quality" value="normal"><span class="bubble">B</span><span>Normal<small>Smaller copy</small></span></label>
+          <label class="opt"><input class="bubble-input" type="radio" name="quality" value="hd" checked><span class="bubble">A</span><span>HD<small>Sharper version</small></span></label>
+          <label class="opt"><input class="bubble-input" type="radio" name="quality" value="normal"><span class="bubble">B</span><span>Normal<small>Standard version</small></span></label>
         </fieldset>
         <fieldset>
           <legend>Save as</legend>
@@ -376,7 +376,7 @@
           <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="6" width="9" height="9" rx="2"/><path d="m6.5 10.5 2 2 3.5-4"/><rect x="4" y="25" width="9" height="9" rx="2"/><path d="m6.5 29.5 2 2 3.5-4"/><path d="M19 10.5h17M19 29.5h17"/></svg>
           <div>
             <h3>Tick papers right on the page</h3>
-            <p>Select multiple adds a checkbox next to every paper link. The same list sits in a panel with a filter box and a select-all, so you can grab a whole chapter list in two clicks.</p>
+            <p>Select multiple adds a checkbox to every paper in the list. The same list sits in a panel with a filter box and a select-all. If the list runs over several pages, one click adds the papers from the other pages too.</p>
           </div>
         </div>
         <div class="feature">
@@ -389,15 +389,15 @@
         <div class="feature">
           <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="9" width="32" height="22" rx="3"/><path d="M11 16v8M11 20h5M16 16v8M22 16v8h3a4 4 0 0 0 0-8z"/></svg>
           <div>
-            <h3>HD or Normal quality</h3>
-            <p>HD saves the original file. Normal makes a lighter copy for phones and slow connections. It also applies to the single Download button.</p>
+            <h3>HD or Normal version</h3>
+            <p>selfstudys.com offers most papers in a regular and an HD version. Pick one and the script fetches that version of every paper, including from the single Download button.</p>
           </div>
         </div>
         <div class="feature">
           <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="20" cy="20" r="15"/><path d="M20 11v9l6 4"/></svg>
           <div>
             <h3>Progress you can follow</h3>
-            <p>Each paper shows where it's up to and how much smaller it got. You can cancel at any time. If one fails, it stays ticked so you can retry just that one.</p>
+            <p>Each paper shows where it's up to and which version was saved. You can cancel at any time. If one fails, it stays ticked so you can retry just that one.</p>
           </div>
         </div>
       </div>
@@ -408,26 +408,25 @@
     <div class="wrap">
       <div class="section-head">
         <h2>HD or Normal?</h2>
-        <p>Choose HD to print, or if you'll want to zoom in on small diagrams. Choose Normal to save space and data.</p>
+        <p>Next to most papers, selfstudys.com shows two PDF buttons: a regular one and an HD one. This setting decides which of the two the script saves.</p>
       </div>
       <div class="table-scroll">
         <table class="compare">
           <thead>
             <tr>
               <td></td>
-              <th scope="col">HD<small>The original file, untouched</small></th>
-              <th scope="col">Normal<small>A copy rebuilt at about 100 DPI</small></th>
+              <th scope="col">HD<small>The paper behind the HD button</small></th>
+              <th scope="col">Normal<small>The paper behind the regular PDF button</small></th>
             </tr>
           </thead>
           <tbody>
-            <tr><th scope="row">File size</th><td>As big as the original</td><td>Often several times smaller for scanned papers. In testing, a 3-page scan went from 9.8 MB to 0.8 MB.</td></tr>
-            <tr><th scope="row">Sharpness</th><td>Full detail at any zoom</td><td>Clear on a phone or laptop screen. Fine print gets soft if you zoom in a lot.</td></tr>
-            <tr><th scope="row">Copy and search text</th><td>Yes, if the original allows it</td><td>No. Each page becomes an image.</td></tr>
-            <tr><th scope="row">Speed</th><td>As fast as your connection</td><td>A few extra seconds per paper while pages are redrawn</td></tr>
+            <tr><th scope="row">Good for</th><td>Printing, and zooming in on small diagrams</td><td>Everyday reading</td></tr>
+            <tr><th scope="row">If it's missing</th><td>The Normal version is saved instead</td><td>The HD version is saved instead</td></tr>
+            <tr><th scope="row">Also applies to</th><td colspan="2">The single Download button. On a paper's page it fetches the version you picked, even if you opened the other one.</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="compare-note">If a Normal copy would come out bigger than the original, which can happen with text-only PDFs, the script keeps the original instead and tells you.</p>
+      <p class="compare-note">When the script has to fall back to the other version, the paper's line in the list says so, for example "Normal (HD not available)".</p>
     </div>
   </section>
 
@@ -451,7 +450,7 @@
         </details>
         <details>
           <summary>Does the script send my data anywhere?</summary>
-          <p>No. It runs in your browser and only talks to selfstudys.com and the servers its PDFs are stored on. The ZIP and the Normal copies are made on your own device.</p>
+          <p>No. It runs in your browser and only talks to selfstudys.com and the servers its PDFs are stored on. The ZIP is put together on your own device.</p>
         </details>
       </div>
     </div>
@@ -515,10 +514,10 @@
       receipt.textContent = '';
       const out = [];
       for (let i = 0; i < list.length; i++) {
-        receipt.textContent = (normal ? 'Compressing ' : 'Fetching ') + list[i].name;
+        receipt.textContent = 'Fetching the ' + (normal ? 'Normal' : 'HD') + ' version of ' + list[i].name;
         await new Promise(r => setTimeout(r, reduce ? 0 : 520));
         meter.style.width = ((i + 1) / list.length * 100) + '%';
-        out.push({ name: list[i].name, mb: normal ? list[i].mb * 0.18 : list[i].mb });
+        out.push({ name: list[i].name, mb: normal ? list[i].mb * 0.7 : list[i].mb });
       }
       const total = out.reduce((s, f) => s + f.mb, 0);
       receipt.innerHTML = zip
