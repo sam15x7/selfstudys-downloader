@@ -2,7 +2,7 @@
 // @name         SelfStudys PDF Downloader
 // @namespace    http://tampermonkey.net/
 // @version      2.0
-// @description  Bypasses PDF restrictions, auto-names files, and batch-downloads many papers at once (ZIP or separate files, HD or Normal quality).
+// @description  Bypasses PDF restrictions, auto-names files, and batch-downloads many papers at once (ZIP or separate files, HD or Normal version).
 // @author       Samihan (github.com/sam15x7)
 // @homepageURL  https://github.com/sam15x7/selfstudys-downloader
 // @updateURL    https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js
@@ -10,8 +10,6 @@
 // @match        *://*.selfstudys.com/*
 // @match        *://selfstudys.com/*
 // @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
-// @require      https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js
-// @require      https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @grant        GM_getValue
@@ -42,12 +40,9 @@
     };
 
     const settings = {
-        quality: store.get('quality', 'hd') === 'normal' ? 'normal' : 'hd',   // 'hd' = original file, 'normal' = compressed copy
+        quality: store.get('quality', 'hd') === 'normal' ? 'normal' : 'hd',   // which of the site's two versions to save
         saveAs: store.get('saveAs', 'zip') === 'files' ? 'files' : 'zip'      // 'zip' = one archive, 'files' = separate PDFs
     };
-
-    // "Normal" quality: every page is re-drawn at ~100 DPI and saved as a JPEG.
-    const NORMAL_QUALITY = { dpi: 100, maxSide: 1600, jpeg: 0.62 };
 
     /* =====================================================================
      *  SMALL HELPERS
@@ -141,11 +136,12 @@
         }
 
         // Ultimate fallback for the name: the tab title
+        const named = !!pdfName;
         if (!pdfName) pdfName = pageBaseName(doc);
         if (!pdfUrl) return null;
 
         try { pdfUrl = new URL(pdfUrl, baseUrl).href; } catch (e) { return null; }
-        return { url: pdfUrl, name: cleanFileName(pdfName) };
+        return { url: pdfUrl, name: cleanFileName(pdfName), named };
     }
 
     /* =====================================================================
@@ -234,139 +230,91 @@
     }
 
     /* =====================================================================
-     *  "NORMAL" QUALITY: re-draw pages with pdf.js and pack them as JPEGs
+     *  HD / NORMAL: selfstudys.com serves every paper in two versions.
+     *    Normal: /books/<path>/<id>
+     *    HD:     /advance-pdf-viewer/<path>/<id>
      * ===================================================================== */
-    function buildJpegPdf(pages) {
-        const enc = new TextEncoder();
-        const chunks = [];
-        const offsets = [];
-        let size = 0;
-        const push = (data) => {
-            const bytes = typeof data === 'string' ? enc.encode(data) : data;
-            chunks.push(bytes);
-            size += bytes.length;
-        };
-        const obj = (id, body) => {
-            offsets[id] = size;
-            push(id + ' 0 obj\n' + body + '\nendobj\n');
-        };
+    const NORMAL_PREFIX = /^\/books\//;
+    const HD_PREFIX = /^\/advance-pdf-viewer\//;
 
-        const count = 2 + pages.length * 3;
-        push('%PDF-1.4\n%âãÏÓ\n');
-        obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
-        const kids = pages.map((_, i) => (3 + i * 3) + ' 0 R').join(' ');
-        obj(2, '<< /Type /Pages /Kids [' + kids + '] /Count ' + pages.length + ' >>');
-
-        pages.forEach((p, i) => {
-            const pageId = 3 + i * 3, contentId = pageId + 1, imageId = pageId + 2;
-            const w = p.pageWidth.toFixed(2), h = p.pageHeight.toFixed(2);
-            obj(pageId, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + w + ' ' + h + '] ' +
-                '/Resources << /XObject << /Im0 ' + imageId + ' 0 R >> >> /Contents ' + contentId + ' 0 R >>');
-            const content = 'q\n' + w + ' 0 0 ' + h + ' 0 0 cm\n/Im0 Do\nQ\n';
-            obj(contentId, '<< /Length ' + content.length + ' >>\nstream\n' + content + 'endstream');
-            offsets[imageId] = size;
-            push(imageId + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + p.width + ' /Height ' + p.height +
-                ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + p.jpeg.length + ' >>\nstream\n');
-            push(p.jpeg);
-            push('\nendstream\nendobj\n');
-        });
-
-        const xrefAt = size;
-        let xref = 'xref\n0 ' + (count + 1) + '\n0000000000 65535 f \n';
-        for (let id = 1; id <= count; id++) xref += String(offsets[id]).padStart(10, '0') + ' 00000 n \n';
-        push(xref + 'trailer\n<< /Size ' + (count + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefAt + '\n%%EOF\n');
-
-        const out = new Uint8Array(size);
-        let pos = 0;
-        chunks.forEach(c => { out.set(c, pos); pos += c.length; });
-        return out.buffer;
+    function versionUrls(href) {
+        try {
+            const u = new URL(href, location.href);
+            u.hash = '';
+            if (HD_PREFIX.test(u.pathname)) {
+                const n = new URL(u.href);
+                n.pathname = u.pathname.replace(HD_PREFIX, '/books/');
+                return { normal: n.href, hd: u.href };
+            }
+            if (NORMAL_PREFIX.test(u.pathname)) {
+                const h = new URL(u.href);
+                h.pathname = u.pathname.replace(NORMAL_PREFIX, '/advance-pdf-viewer/');
+                return { normal: u.href, hd: h.href };
+            }
+        } catch (e) { /* ignore */ }
+        return { normal: null, hd: null };
     }
 
-    async function compressPdf(buffer, job, onPage) {
-        const lib = (typeof pdfjsLib !== 'undefined') ? pdfjsLib : globalThis.pdfjsLib;
-        if (!lib) throw new Error('PDF engine not loaded');
+    // url of a paper page -> Promise<pdf info | null>, shared by every download
+    const pageInfoCache = new Map();
 
-        // pass a copy: pdf.js may take ownership of the bytes we hand it
-        const pdf = await lib.getDocument({ data: new Uint8Array(buffer.slice(0)), isEvalSupported: false }).promise;
-        const pages = [];
-        try {
-            for (let n = 1; n <= pdf.numPages; n++) {
-                job.check();
-                const page = await pdf.getPage(n);
-                const base = page.getViewport({ scale: 1 });
-                const scale = Math.min(NORMAL_QUALITY.dpi / 72, NORMAL_QUALITY.maxSide / Math.max(base.width, base.height));
-                const viewport = page.getViewport({ scale });
-
-                const canvas = document.createElement('canvas');
-                canvas.width = Math.max(1, Math.ceil(viewport.width));
-                canvas.height = Math.max(1, Math.ceil(viewport.height));
-                const ctx = canvas.getContext('2d', { alpha: false });
-                ctx.fillStyle = '#ffffff';
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
-                await page.render({ canvasContext: ctx, viewport }).promise;
-
-                const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', NORMAL_QUALITY.jpeg));
-                if (!blob) throw new Error('Could not draw page ' + n);
-                pages.push({
-                    jpeg: new Uint8Array(await blob.arrayBuffer()),
-                    width: canvas.width,
-                    height: canvas.height,
-                    pageWidth: base.width,
-                    pageHeight: base.height
-                });
-                canvas.width = canvas.height = 0;
-                page.cleanup();
-                if (onPage) onPage(n, pdf.numPages);
-            }
-        } finally {
-            pdf.destroy();
+    function getPageInfo(url, job) {
+        if (!pageInfoCache.has(url)) {
+            const p = fetchPageText(url, job).then(html => {
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                return extractPdfInfo(doc, url);
+            });
+            p.catch(() => pageInfoCache.delete(url));   // let a retry fetch again
+            pageInfoCache.set(url, p);
         }
-        return buildJpegPdf(pages);
+        return pageInfoCache.get(url);
     }
 
     /* =====================================================================
-     *  ONE FILE: resolve page -> fetch PDF -> (optionally) compress
+     *  ONE FILE: pick HD or Normal page -> find its PDF -> download it.
+     *  If the chosen version is missing, the other one is used instead.
      * ===================================================================== */
-    async function resolveItem(item, job) {
-        if (item.resolved) return item.resolved;
-        if (item.info) { item.resolved = item.info; return item.resolved; }
+    async function fetchItemPdf(item, job, report) {
+        let order;
         if (item.direct) {
-            let name = item.title;
-            try { if (!name) name = decodeURIComponent(new URL(item.href).pathname.split('/').pop()); } catch (e) { /* ignore */ }
-            item.resolved = { url: item.href, name: cleanFileName(name) };
-            return item.resolved;
+            order = [item.href];
+        } else {
+            order = settings.quality === 'hd' ? [item.hdHref, item.href] : [item.href, item.hdHref];
+            order = order.filter((u, i) => u && order.indexOf(u) === i);
         }
-        const html = await fetchPageText(item.href, job);
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-        const info = extractPdfInfo(doc, item.href);
-        if (!info) throw new Error('No PDF on that page');
-        item.resolved = info;
-        return info;
-    }
 
-    async function getPdfBytes(info, job, report) {
-        let bytes = await fetchBinary(info.url, job, (loaded, total) => {
-            report(total ? 'Downloading ' + Math.round(loaded / total * 100) + '%' : 'Downloading ' + formatBytes(loaded));
-        });
-        job.check();
-        if (!looksLikePdf(bytes)) throw new Error('That link did not return a PDF');
-
-        let note = formatBytes(bytes.byteLength);
-        if (settings.quality === 'normal') {
+        let lastError = new Error('No PDF on that page');
+        for (let i = 0; i < order.length; i++) {
+            const pageUrl = order[i];
+            const isHd = !!item.hdHref && pageUrl === item.hdHref;
             try {
-                const small = await compressPdf(bytes, job, (n, total) => report('Compressing page ' + n + '/' + total));
-                if (small.byteLength < bytes.byteLength) {
-                    note = formatBytes(bytes.byteLength) + ' → ' + formatBytes(small.byteLength);
-                    bytes = small;
+                report(i === 0 ? 'Finding the PDF…' : 'Trying the ' + (isHd ? 'HD' : 'Normal') + ' version…');
+                let info;
+                if (item.direct) {
+                    info = { url: pageUrl, name: cleanFileName(item.title), named: false };
                 } else {
-                    note = formatBytes(bytes.byteLength) + ' (already small, kept original)';
+                    info = await getPageInfo(pageUrl, job);
+                    if (!info) throw new Error('No PDF on that page');
                 }
+                const bytes = await fetchBinary(info.url, job, (loaded, total) => {
+                    report(total ? 'Downloading ' + Math.round(loaded / total * 100) + '%' : 'Downloading ' + formatBytes(loaded));
+                });
+                job.check();
+                if (!looksLikePdf(bytes)) throw new Error('That link did not return a PDF');
+
+                const name = info.named ? info.name : cleanFileName(item.title || info.name);
+                let note = formatBytes(bytes.byteLength);
+                if (!item.direct && item.hdHref) {
+                    note += ', ' + (isHd ? 'HD' : 'Normal');
+                    if (i > 0) note += ' (' + (isHd ? 'Normal' : 'HD') + ' not available)';
+                }
+                return { bytes, name, note };
             } catch (e) {
-                if (e instanceof CancelledError) throw e;
-                note = formatBytes(bytes.byteLength) + ' (could not compress, kept original)';
+                if (e instanceof CancelledError || job.cancelled) throw new CancelledError();
+                lastError = e;
             }
         }
-        return { bytes, note };
+        throw lastError;
     }
 
     function saveBlob(blob, filename) {
@@ -671,10 +619,20 @@
             .ssb-check input:indeterminate + .ssb-box::after { border-left: 0; width: 8px; height: 0; transform: none; }
             .ssb-check input:focus-visible + .ssb-box { outline: 2px solid #ffb3bd; outline-offset: 2px; }
 
-            .ssb-list { list-style: none; margin: 0; padding: 6px 8px; overflow-y: auto; flex: 1; min-height: 80px; }
+            #ss-batch-panel ul, #ss-batch-panel li { list-style: none; margin: 0; padding: 0; }
+            #ss-batch-panel label { margin: 0; font-weight: inherit; }
+            .ssb-more {
+              margin: 8px 16px 0; height: 34px; border-radius: 9px; cursor: pointer;
+              border: 1px dashed rgba(255,255,255,0.3); background: transparent; color: #ffb3bd;
+              font-size: 13px; font-weight: 600;
+            }
+            .ssb-more:hover { background: rgba(255,85,105,0.12); }
+            .ssb-more[hidden] { display: none; }
+            .ssb-more:disabled { opacity: 0.5; cursor: not-allowed; }
+            #ss-batch-panel .ssb-list { list-style: none; margin: 0; padding: 6px 8px; overflow-y: auto; flex: 1; min-height: 80px; }
             .ssb-list::-webkit-scrollbar { width: 8px; }
             .ssb-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 4px; }
-            .ssb-item { border-radius: 10px; }
+            #ss-batch-panel .ssb-item { border-radius: 10px; }
             .ssb-item:hover { background: rgba(255,255,255,0.05); }
             .ssb-item > label { display: flex; align-items: flex-start; gap: 10px; padding: 8px; white-space: normal; width: 100%; }
             .ssb-item .ssb-box { margin-top: 1px; }
@@ -688,7 +646,7 @@
             .ssb-item[data-state="working"] .ssb-state { color: #ffd479; }
             .ssb-item[data-state="done"] .ssb-state { color: #6ee7a8; }
             .ssb-item[data-state="error"] .ssb-state { color: #ff8a98; }
-            .ssb-empty { padding: 22px 16px; color: #9aa3b5; text-align: center; }
+            #ss-batch-panel .ssb-empty { padding: 22px 16px; color: #9aa3b5; text-align: center; }
 
             .ssb-foot { padding: 12px 16px 16px; border-top: 1px solid rgba(255,255,255,0.08); }
             .ssb-progress { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.08); overflow: hidden; margin-bottom: 8px; }
@@ -716,6 +674,7 @@
             }
             .ss-inline-pick[aria-checked="true"] { background: #ff5569; }
             .ss-inline-pick[aria-checked="true"]::after { transform: rotate(-45deg) translate(1px, -1px) scale(1); }
+            li.chapterLi > .ss-inline-pick { margin-left: 12px; }
             .ss-picked { outline: 2px dashed rgba(255, 85, 105, 0.7) !important; outline-offset: 2px; border-radius: 4px; }
 
             /* --- TOAST --- */
@@ -749,7 +708,8 @@
     };
 
     const EXCLUDED_PATHS = /\/(login|logout|register|signup|sign-up|signin|sign-in|contact|contact-us|about|about-us|privacy|privacy-policy|terms|terms-and-conditions|disclaimer|advertise|advertise-with-us|careers|sitemap|search|cart|account|profile|faq|faqs)(\/|\.html?|$)/i;
-    const SKIP_CONTAINERS = '#ss-widget-container, header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"], .navbar, .breadcrumb, .footer';
+    const SKIP_CONTAINERS = '#ss-widget-container, header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"], ' +
+        '.navbar, .breadcrumb, .footer, .nav-left, .mobile-short-area, .sidebar, .pagination, #lPagination, .modal, .sharing-caring-bar';
 
     const batch = {
         items: [],
@@ -758,6 +718,8 @@
         filter: '',
         open: false,
         busy: false,
+        usesRows: false,
+        loadedPages: new Set(),
         job: null,
         els: {}
     };
@@ -772,6 +734,37 @@
         return text.length > 140 ? text.slice(0, 137) + '…' : text;
     }
 
+    // selfstudys.com list pages: <ul class="colored-links"><li class="chapterLi">
+    //   <a class="gotopdfpage" href="/books/…/ID"><em class="chapterName">Title</em></a>
+    //   <div class="download-pdf"> normal link + HD link (/advance-pdf-viewer/…) </div>
+    function parseChapterRows(root, baseUrl, pageNo, onPage) {
+        const rows = [];
+        root.querySelectorAll('li.chapterLi').forEach(li => {
+            let normal = null, hd = null;
+            li.querySelectorAll('a[href]').forEach(a => {
+                if (a.classList.contains('ss-inline-pick')) return;
+                let u;
+                try { u = new URL(a.getAttribute('href'), baseUrl); } catch (e) { return; }
+                u.hash = '';
+                if (HD_PREFIX.test(u.pathname)) hd = hd || u.href;
+                else if (u.hostname === location.hostname) normal = normal || u.href;
+            });
+            const v = versionUrls(normal || hd);
+            normal = normal || v.normal;
+            hd = hd || v.hd;
+            if (!normal) return;
+            const nameEl = li.querySelector('.chapterName');
+            let title = (nameEl ? nameEl.textContent : '').replace(/\s+/g, ' ').trim();
+            if (!title) {
+                const first = li.querySelector('a[href]');
+                title = first ? linkLabel(first) : '';
+            }
+            rows.push({ href: normal, hdHref: hd, title: title || prettyPath(normal), direct: false, page: pageNo, hosts: onPage ? [li] : [] });
+        });
+        return rows;
+    }
+
+    // Any other layout: collect content links, skipping menus, header, footer and sidebars
     function scanPageLinks() {
         const here = location.href.split('#')[0];
         const found = [];
@@ -786,56 +779,134 @@
                 try { url = new URL(raw, location.href); } catch (e) { return; }
                 if (!/^https?:$/.test(url.protocol)) return;
                 url.hash = '';
-                const href = url.href;
-                if (href === here) return;
+                if (url.href === here) return;
                 const direct = isPdfUrl(url);
                 if (!direct) {
                     if (url.hostname !== location.hostname) return;
                     if (url.pathname === '/' || EXCLUDED_PATHS.test(url.pathname)) return;
                     if (/\.(jpe?g|png|gif|webp|svg|css|js|zip|rar|mp4|mp3|xml|json)$/i.test(url.pathname)) return;
                 }
+                const v = direct ? { normal: null, hd: null } : versionUrls(url.href);
+                const key = v.normal || url.href;            // normal + HD links of one paper = one entry
+                if (key === here || v.hd === here) return;
                 const title = linkLabel(a);
                 if (!title) return;
-                if (seen.has(href)) { seen.get(href).anchors.push(a); return; }
-                const entry = { href, title, direct, anchors: [a] };
-                seen.set(href, entry);
+                if (seen.has(key)) { seen.get(key).hosts.push(a); return; }
+                const entry = { href: key, hdHref: v.hd, title, direct, page: 0, hosts: [a] };
+                seen.set(key, entry);
                 found.push(entry);
             });
         };
         consider(true);
-        if (!found.length) consider(false);   // page has no <main>-style content? look everywhere
+        if (!found.length) consider(false);   // page has no recognisable content area? look everywhere
         return found;
+    }
+
+    function makeItem(found, old) {
+        const it = old.get(found.href) || { id: batch.nextId++, href: found.href, checked: false, state: 'idle', note: '' };
+        it.hdHref = found.hdHref || null;
+        it.direct = !!found.direct;
+        it.title = found.title;
+        it.page = found.page || 0;
+        it.hosts = found.hosts || [];
+        return it;
     }
 
     function refreshItems() {
         const old = batch.byHref;
         const items = [];
         const map = new Map();
+        const add = (found) => {
+            if (map.has(found.href)) return;
+            const it = makeItem(found, old);
+            items.push(it);
+            map.set(found.href, it);
+        };
 
         // The paper open on this page (if any) comes first
-        const current = extractPdfInfo(document, location.href);
+        const here = location.href.split('#')[0];
+        const current = extractPdfInfo(document, here);
         if (current) {
-            const key = location.href.split('#')[0];
-            const it = old.get(key) || { id: batch.nextId++, href: key, direct: false, checked: false, state: 'idle', note: '' };
-            it.current = true;
-            it.info = current;
-            it.title = current.name.replace(/\.pdf$/i, '');
-            it.anchors = [];
-            items.push(it);
-            map.set(key, it);
+            const v = versionUrls(here);
+            pageInfoCache.set(here, Promise.resolve(current));   // no need to fetch this page again
+            add({ href: v.normal || here, hdHref: v.hd, title: current.name.replace(/\.pdf$/i, ''), direct: false, page: 0, hosts: [] });
+            map.get(v.normal || here).current = true;
         }
 
-        scanPageLinks().forEach(f => {
-            if (map.has(f.href)) return;
-            const it = old.get(f.href) || { id: batch.nextId++, href: f.href, direct: f.direct, checked: false, state: 'idle', note: '' };
-            it.title = f.title;
-            it.anchors = f.anchors;
-            items.push(it);
-            map.set(f.href, it);
-        });
+        const rows = parseChapterRows(document, here, currentPageNumber(), true);
+        (rows.length ? rows : scanPageLinks()).forEach(add);
+
+        // keep papers already added from other list pages
+        old.forEach(it => { if (it.page && it.page !== currentPageNumber() && !map.has(it.href)) { items.push(it); map.set(it.href, it); } });
 
         batch.items = items;
         batch.byHref = map;
+        batch.usesRows = rows.length > 0;
+    }
+
+    /* ---- lists split over several pages (?page=2, ?page=3, …) ---- */
+    function currentPageNumber() {
+        try { return parseInt(new URL(location.href).searchParams.get('page'), 10) || 1; } catch (e) { return 1; }
+    }
+
+    function otherListPages() {
+        if (!batch.usesRows) return [];
+        let last = 1;
+        document.querySelectorAll('#lPagination a[href], ul.pagination a[href]').forEach(a => {
+            try {
+                const n = parseInt(new URL(a.getAttribute('href'), location.href).searchParams.get('page'), 10);
+                if (n > last) last = n;
+            } catch (e) { /* ignore */ }
+        });
+        const here = currentPageNumber();
+        const pages = [];
+        for (let n = 1; n <= last; n++) {
+            if (n === here || batch.loadedPages.has(n)) continue;
+            const u = new URL(location.href);
+            u.hash = '';
+            if (n === 1) u.searchParams.delete('page'); else u.searchParams.set('page', String(n));
+            pages.push({ n, url: u.href });
+        }
+        return pages;
+    }
+
+    async function loadOtherPages() {
+        const pages = otherListPages();
+        if (!pages.length || batch.busy) return;
+        const job = createJob();
+        batch.job = job;
+        batch.busy = true;
+        renderList();
+        let added = 0, failed = 0;
+        try {
+            for (let i = 0; i < pages.length; i++) {
+                setStatus('Reading list page ' + pages[i].n + ' (' + (i + 1) + ' of ' + pages.length + ')…');
+                setProgress((i + 1) / pages.length);
+                try {
+                    const html = await fetchPageText(pages[i].url, job);
+                    const doc = new DOMParser().parseFromString(html, 'text/html');
+                    parseChapterRows(doc, pages[i].url, pages[i].n, false).forEach(found => {
+                        if (batch.byHref.has(found.href)) return;
+                        const it = makeItem(found, batch.byHref);
+                        batch.items.push(it);
+                        batch.byHref.set(it.href, it);
+                        added++;
+                    });
+                    batch.loadedPages.add(pages[i].n);
+                } catch (e) {
+                    if (e instanceof CancelledError || job.cancelled) break;
+                    failed++;
+                }
+            }
+        } finally {
+            batch.busy = false;
+            batch.job = null;
+        }
+        setProgress(0);
+        setStatus(job.cancelled ? 'Stopped. ' + added + ' papers were added.'
+            : 'Added ' + added + ' paper' + (added === 1 ? '' : 's') + ' from ' + (pages.length - failed) + ' more page' + (pages.length - failed === 1 ? '' : 's') + '.' +
+              (failed ? ' ' + failed + ' page' + (failed === 1 ? '' : 's') + ' could not be read.' : ''));
+        renderList();
     }
 
     /* ---- checkboxes placed next to links on the page itself ---- */
@@ -846,7 +917,7 @@
 
     function addInlinePicks() {
         removeInlinePicks();
-        batch.items.forEach(it => (it.anchors || []).forEach(a => {
+        batch.items.forEach(it => (it.hosts || []).forEach(host => {
             const pick = document.createElement('span');
             pick.className = 'ss-inline-pick';
             pick.setAttribute('role', 'checkbox');
@@ -854,7 +925,7 @@
             pick.title = 'Add to batch download';
             pick.tabIndex = 0;
             pick.dataset.ssId = String(it.id);
-            a.insertBefore(pick, a.firstChild);
+            host.insertBefore(pick, host.firstChild);
         }));
         syncInlinePicks();
     }
@@ -908,7 +979,8 @@
         } else {
             els.list.innerHTML = items.map(it => {
                 const tag = it.current ? '<span class="ssb-tag">This page</span>'
-                    : it.direct ? '<span class="ssb-tag">PDF</span>' : '';
+                    : it.direct ? '<span class="ssb-tag">PDF</span>'
+                    : it.page && it.page !== currentPageNumber() ? '<span class="ssb-tag">Page ' + it.page + '</span>' : '';
                 return '<li class="ssb-item" data-id="' + it.id + '" data-state="' + it.state + '">' +
                     '<label class="ssb-check">' +
                     '<input type="checkbox"' + (it.checked ? ' checked' : '') + (batch.busy ? ' disabled' : '') + '>' +
@@ -961,6 +1033,14 @@
             b.disabled = batch.busy;
         });
         els.rescan.disabled = batch.busy;
+        const more = otherListPages();
+        els.pages.hidden = !more.length;
+        els.pages.disabled = batch.busy;
+        if (more.length) {
+            els.pages.textContent = more.length === 1
+                ? 'Add papers from page ' + more[0].n
+                : 'Add papers from ' + more.length + ' more pages';
+        }
         syncInlinePicks();
     }
 
@@ -1020,11 +1100,9 @@
             if (job.cancelled) { it.state = 'idle'; it.note = 'Cancelled'; updateItemRow(it); return; }
             const report = (text) => { it.state = 'working'; it.note = text; updateItemRow(it); };
             try {
-                report('Finding the PDF…');
-                const info = await resolveItem(it, job);
-                const result = await getPdfBytes(info, job, report);
+                const result = await fetchItemPdf(it, job, report);
                 job.check();
-                const name = uniqueName(info.name, used);
+                const name = uniqueName(result.name, used);
                 if (zip) {
                     zip.file(name, result.bytes, { binary: true });
                     it.note = 'Added to ZIP: ' + result.note;
@@ -1102,8 +1180,8 @@
                 <div class="ssb-field">
                     <span class="ssb-label">Quality</span>
                     <div class="ssb-seg" data-setting="quality" role="group" aria-label="Quality">
-                        <button type="button" data-value="hd"><b>HD</b><small>Original file</small></button>
-                        <button type="button" data-value="normal"><b>Normal</b><small>Smaller, compressed</small></button>
+                        <button type="button" data-value="hd"><b>HD</b><small>Sharper version</small></button>
+                        <button type="button" data-value="normal"><b>Normal</b><small>Standard version</small></button>
                     </div>
                 </div>
                 <div class="ssb-field">
@@ -1118,6 +1196,7 @@
                 <label class="ssb-check"><input type="checkbox" data-ref="all"><span class="ssb-box"></span>All</label>
                 <input class="ssb-search" type="search" placeholder="Filter by name" aria-label="Filter by name" data-ref="filter">
             </div>
+            <button type="button" class="ssb-more" data-ref="pages" hidden></button>
             <ul class="ssb-list" data-ref="list"></ul>
             <div class="ssb-foot">
                 <div class="ssb-progress"><div class="ssb-bar" data-ref="bar"></div></div>
@@ -1162,6 +1241,9 @@
             if (it) { it.checked = e.target.checked; updateSummary(); }
         });
         els.start.addEventListener('click', startBatch);
+        els.pages.addEventListener('click', loadOtherPages);
+        // the site blocks text selection on <body>; keep it working inside the panel's filter box
+        panel.addEventListener('selectstart', e => e.stopPropagation());
         els.cancel.addEventListener('click', () => {
             if (batch.job) { batch.job.cancel(); setStatus('Cancelling…'); }
         });
@@ -1183,17 +1265,22 @@
     }
 
     async function downloadCurrentPage() {
-        const info = extractPdfInfo(document, location.href);
+        const here = location.href.split('#')[0];
+        const info = extractPdfInfo(document, here);
         if (!info) {
             alert('Could not find the hidden PDF link on this specific page.');
             return;
         }
+        // Use this page's PDF, or fetch the other version if HD/Normal says so
+        const v = versionUrls(here);
+        pageInfoCache.set(here, Promise.resolve(info));
+        const item = { href: v.normal || here, hdHref: v.hd, title: info.name.replace(/\.pdf$/i, ''), direct: false };
         const job = createJob();
         try {
-            showToast(settings.quality === 'normal' ? 'Downloading (Normal quality)…' : 'Downloading (HD)…');
-            const result = await getPdfBytes(info, job, text => showToast(text));
-            saveBlob(new Blob([result.bytes], { type: 'application/pdf' }), info.name);
-            showToast('Saved ' + info.name + ' (' + result.note + ')', 5000);
+            showToast('Downloading (' + (settings.quality === 'hd' ? 'HD' : 'Normal') + ')…');
+            const result = await fetchItemPdf(item, job, text => showToast(text));
+            saveBlob(new Blob([result.bytes], { type: 'application/pdf' }), result.name);
+            showToast('Saved ' + result.name + ' (' + result.note + ')', 5000);
         } catch (e) {
             // Could not read the file ourselves: hand the link to the browser instead
             showToast('Could not fetch the file directly (' + ((e && e.message) || 'error') + '). Opening it in a new tab.', 6000);
