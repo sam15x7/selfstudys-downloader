@@ -1,15 +1,396 @@
 // ==UserScript==
 // @name         SelfStudys PDF Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.7
-// @description  Bypasses PDF restrictions, auto-names files perfectly, and includes a custom social dock.
+// @version      2.0
+// @description  Bypasses PDF restrictions, auto-names files, and batch-downloads many papers at once (ZIP or separate files, HD or Normal quality).
 // @author       Samihan (github.com/sam15x7)
+// @homepageURL  https://github.com/sam15x7/selfstudys-downloader
+// @updateURL    https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js
+// @downloadURL  https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js
 // @match        *://*.selfstudys.com/*
-// @grant        none
+// @match        *://selfstudys.com/*
+// @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
+// @require      https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js
+// @require      https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      *
 // ==/UserScript==
 
 (function() {
     'use strict';
+
+    /* =====================================================================
+     *  SETTINGS (remembered between visits)
+     * ===================================================================== */
+    const DEFAULT_NAME = 'SelfStudys_Document';
+
+    const store = {
+        get(key, fallback) {
+            try { if (typeof GM_getValue === 'function') return GM_getValue(key, fallback); } catch (e) { /* ignore */ }
+            try {
+                const raw = localStorage.getItem('ssdl:' + key);
+                return raw === null ? fallback : JSON.parse(raw);
+            } catch (e) { return fallback; }
+        },
+        set(key, value) {
+            try { if (typeof GM_setValue === 'function') { GM_setValue(key, value); return; } } catch (e) { /* ignore */ }
+            try { localStorage.setItem('ssdl:' + key, JSON.stringify(value)); } catch (e) { /* ignore */ }
+        }
+    };
+
+    const settings = {
+        quality: store.get('quality', 'hd') === 'normal' ? 'normal' : 'hd',   // 'hd' = original file, 'normal' = compressed copy
+        saveAs: store.get('saveAs', 'zip') === 'files' ? 'files' : 'zip'      // 'zip' = one archive, 'files' = separate PDFs
+    };
+
+    // "Normal" quality: every page is re-drawn at ~100 DPI and saved as a JPEG.
+    const NORMAL_QUALITY = { dpi: 100, maxSide: 1600, jpeg: 0.62 };
+
+    /* =====================================================================
+     *  SMALL HELPERS
+     * ===================================================================== */
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    function cleanFileName(name) {
+        let n = String(name || DEFAULT_NAME)
+            .replace(/[\/\\?%*:|"<>\u0000-\u001f]/g, '-')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (!n) n = DEFAULT_NAME;
+        n = n.replace(/\.pdf$/i, '');
+        if (n.length > 150) n = n.slice(0, 150).trim();
+        return n + '.pdf';
+    }
+
+    function uniqueName(name, used) {
+        let candidate = name;
+        let i = 2;
+        while (used.has(candidate.toLowerCase())) {
+            candidate = name.replace(/\.pdf$/i, '') + ' (' + (i++) + ').pdf';
+        }
+        used.add(candidate.toLowerCase());
+        return candidate;
+    }
+
+    function formatBytes(n) {
+        if (!n && n !== 0) return '';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(0) + ' KB';
+        return (n / 1024 / 1024).toFixed(1) + ' MB';
+    }
+
+    function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function isPdfUrl(url) {
+        return /\.pdf$/i.test(url.pathname) || /\/sitepdfs\//i.test(url.pathname);
+    }
+
+    function pageBaseName(doc) {
+        const t = ((doc || document).title || '').split('|')[0].trim();
+        return t || 'SelfStudys';
+    }
+
+    /* =====================================================================
+     *  FIND THE HIDDEN PDF IN A PAGE (works for this page or a fetched one)
+     * ===================================================================== */
+    function extractPdfInfo(doc, baseUrl) {
+        let pdfUrl = '';
+        let pdfName = '';
+
+        const scripts = doc.getElementsByTagName('script');
+        for (let i = 0; i < scripts.length; i++) {
+            const scriptContent = scripts[i].textContent || '';
+
+            // 1. The URL
+            if (!pdfUrl) {
+                const match = scriptContent.match(/var\s+pdfPath\s*=\s*["']([^"']+)["']/i);
+                if (match && match[1]) {
+                    pdfUrl = match[1];
+                } else {
+                    const fallbackMatch = scriptContent.match(/(https?:\/\/[^\s"']+sitepdfs\/[a-zA-Z0-9]+)/i);
+                    if (fallbackMatch && fallbackMatch[1]) pdfUrl = fallbackMatch[1];
+                }
+            }
+
+            // 2. The name (Adobe viewer first, then the normal embed's apiData object)
+            if (!pdfName) {
+                const adobeNameMatch = scriptContent.match(/fileName:\s*["']([^"']+)["']/i);
+                if (adobeNameMatch && adobeNameMatch[1]) {
+                    pdfName = adobeNameMatch[1];
+                } else {
+                    const apiDataMatch = scriptContent.match(/apiData\s*=\s*\{[\s\S]*?title\s*:\s*["']([^"']+)["']/i);
+                    if (apiDataMatch && apiDataMatch[1]) pdfName = apiDataMatch[1];
+                }
+            }
+        }
+
+        // 3. Viewer iframes / embeds (e.g. viewer.html?file=...)
+        if (!pdfUrl) {
+            const frames = doc.querySelectorAll('iframe[src], embed[src], object[data]');
+            for (const el of frames) {
+                const src = el.getAttribute('src') || el.getAttribute('data') || '';
+                const fileParam = src.match(/[?&]file=([^&#]+)/i);
+                if (fileParam) { pdfUrl = decodeURIComponent(fileParam[1]); break; }
+                if (/\.pdf(\?|#|$)/i.test(src) || /sitepdfs\//i.test(src)) { pdfUrl = src; break; }
+            }
+        }
+
+        // Ultimate fallback for the name: the tab title
+        if (!pdfName) pdfName = pageBaseName(doc);
+        if (!pdfUrl) return null;
+
+        try { pdfUrl = new URL(pdfUrl, baseUrl).href; } catch (e) { return null; }
+        return { url: pdfUrl, name: cleanFileName(pdfName) };
+    }
+
+    /* =====================================================================
+     *  NETWORK (cancellable)
+     * ===================================================================== */
+    class CancelledError extends Error {
+        constructor() { super('Cancelled'); this.name = 'CancelledError'; }
+    }
+
+    function createJob() {
+        const aborts = new Set();
+        return {
+            cancelled: false,
+            aborts,
+            cancel() {
+                this.cancelled = true;
+                aborts.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } });
+                aborts.clear();
+            },
+            check() { if (this.cancelled) throw new CancelledError(); }
+        };
+    }
+
+    const gmRequest = (typeof GM_xmlhttpRequest === 'function')
+        ? GM_xmlhttpRequest
+        : (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function')
+            ? GM.xmlHttpRequest.bind(GM)
+            : null;
+
+    function fetchBinary(url, job, onProgress) {
+        job.check();
+        // GM_xmlhttpRequest can read PDFs from other domains (CDNs); plain fetch can't.
+        if (gmRequest) {
+            return new Promise((resolve, reject) => {
+                let req;
+                const abort = () => { try { req && req.abort && req.abort(); } catch (e) { /* ignore */ } reject(new CancelledError()); };
+                req = gmRequest({
+                    method: 'GET',
+                    url,
+                    responseType: 'arraybuffer',
+                    timeout: 120000,
+                    onprogress: e => onProgress && onProgress(e.loaded, e.lengthComputable ? e.total : 0),
+                    onload: r => {
+                        job.aborts.delete(abort);
+                        if (r.status >= 200 && r.status < 300 && r.response) resolve(r.response);
+                        else reject(new Error('Server answered ' + r.status));
+                    },
+                    onerror: () => { job.aborts.delete(abort); reject(new Error('Network error')); },
+                    ontimeout: () => { job.aborts.delete(abort); reject(new Error('Timed out')); }
+                });
+                job.aborts.add(abort);
+            });
+        }
+        const ctrl = new AbortController();
+        const abort = () => ctrl.abort();
+        job.aborts.add(abort);
+        return fetch(url, { credentials: 'include', signal: ctrl.signal })
+            .then(r => {
+                if (!r.ok) throw new Error('Server answered ' + r.status);
+                return r.arrayBuffer();
+            })
+            .catch(e => { if (job.cancelled) throw new CancelledError(); throw e; })
+            .finally(() => job.aborts.delete(abort));
+    }
+
+    function fetchPageText(url, job) {
+        job.check();
+        const ctrl = new AbortController();
+        const abort = () => ctrl.abort();
+        job.aborts.add(abort);
+        return fetch(url, { credentials: 'include', signal: ctrl.signal })
+            .then(r => {
+                if (!r.ok) throw new Error('Page answered ' + r.status);
+                return r.text();
+            })
+            .catch(e => { if (job.cancelled) throw new CancelledError(); throw e; })
+            .finally(() => job.aborts.delete(abort));
+    }
+
+    function looksLikePdf(buffer) {
+        const head = new Uint8Array(buffer, 0, Math.min(1024, buffer.byteLength));
+        for (let i = 0; i < head.length - 4; i++) {
+            if (head[i] === 0x25 && head[i + 1] === 0x50 && head[i + 2] === 0x44 && head[i + 3] === 0x46) return true; // %PDF
+        }
+        return false;
+    }
+
+    /* =====================================================================
+     *  "NORMAL" QUALITY: re-draw pages with pdf.js and pack them as JPEGs
+     * ===================================================================== */
+    function buildJpegPdf(pages) {
+        const enc = new TextEncoder();
+        const chunks = [];
+        const offsets = [];
+        let size = 0;
+        const push = (data) => {
+            const bytes = typeof data === 'string' ? enc.encode(data) : data;
+            chunks.push(bytes);
+            size += bytes.length;
+        };
+        const obj = (id, body) => {
+            offsets[id] = size;
+            push(id + ' 0 obj\n' + body + '\nendobj\n');
+        };
+
+        const count = 2 + pages.length * 3;
+        push('%PDF-1.4\n%âãÏÓ\n');
+        obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+        const kids = pages.map((_, i) => (3 + i * 3) + ' 0 R').join(' ');
+        obj(2, '<< /Type /Pages /Kids [' + kids + '] /Count ' + pages.length + ' >>');
+
+        pages.forEach((p, i) => {
+            const pageId = 3 + i * 3, contentId = pageId + 1, imageId = pageId + 2;
+            const w = p.pageWidth.toFixed(2), h = p.pageHeight.toFixed(2);
+            obj(pageId, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + w + ' ' + h + '] ' +
+                '/Resources << /XObject << /Im0 ' + imageId + ' 0 R >> >> /Contents ' + contentId + ' 0 R >>');
+            const content = 'q\n' + w + ' 0 0 ' + h + ' 0 0 cm\n/Im0 Do\nQ\n';
+            obj(contentId, '<< /Length ' + content.length + ' >>\nstream\n' + content + 'endstream');
+            offsets[imageId] = size;
+            push(imageId + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + p.width + ' /Height ' + p.height +
+                ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + p.jpeg.length + ' >>\nstream\n');
+            push(p.jpeg);
+            push('\nendstream\nendobj\n');
+        });
+
+        const xrefAt = size;
+        let xref = 'xref\n0 ' + (count + 1) + '\n0000000000 65535 f \n';
+        for (let id = 1; id <= count; id++) xref += String(offsets[id]).padStart(10, '0') + ' 00000 n \n';
+        push(xref + 'trailer\n<< /Size ' + (count + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefAt + '\n%%EOF\n');
+
+        const out = new Uint8Array(size);
+        let pos = 0;
+        chunks.forEach(c => { out.set(c, pos); pos += c.length; });
+        return out.buffer;
+    }
+
+    async function compressPdf(buffer, job, onPage) {
+        const lib = (typeof pdfjsLib !== 'undefined') ? pdfjsLib : globalThis.pdfjsLib;
+        if (!lib) throw new Error('PDF engine not loaded');
+
+        // pass a copy: pdf.js may take ownership of the bytes we hand it
+        const pdf = await lib.getDocument({ data: new Uint8Array(buffer.slice(0)), isEvalSupported: false }).promise;
+        const pages = [];
+        try {
+            for (let n = 1; n <= pdf.numPages; n++) {
+                job.check();
+                const page = await pdf.getPage(n);
+                const base = page.getViewport({ scale: 1 });
+                const scale = Math.min(NORMAL_QUALITY.dpi / 72, NORMAL_QUALITY.maxSide / Math.max(base.width, base.height));
+                const viewport = page.getViewport({ scale });
+
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, Math.ceil(viewport.width));
+                canvas.height = Math.max(1, Math.ceil(viewport.height));
+                const ctx = canvas.getContext('2d', { alpha: false });
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                await page.render({ canvasContext: ctx, viewport }).promise;
+
+                const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', NORMAL_QUALITY.jpeg));
+                if (!blob) throw new Error('Could not draw page ' + n);
+                pages.push({
+                    jpeg: new Uint8Array(await blob.arrayBuffer()),
+                    width: canvas.width,
+                    height: canvas.height,
+                    pageWidth: base.width,
+                    pageHeight: base.height
+                });
+                canvas.width = canvas.height = 0;
+                page.cleanup();
+                if (onPage) onPage(n, pdf.numPages);
+            }
+        } finally {
+            pdf.destroy();
+        }
+        return buildJpegPdf(pages);
+    }
+
+    /* =====================================================================
+     *  ONE FILE: resolve page -> fetch PDF -> (optionally) compress
+     * ===================================================================== */
+    async function resolveItem(item, job) {
+        if (item.resolved) return item.resolved;
+        if (item.info) { item.resolved = item.info; return item.resolved; }
+        if (item.direct) {
+            let name = item.title;
+            try { if (!name) name = decodeURIComponent(new URL(item.href).pathname.split('/').pop()); } catch (e) { /* ignore */ }
+            item.resolved = { url: item.href, name: cleanFileName(name) };
+            return item.resolved;
+        }
+        const html = await fetchPageText(item.href, job);
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const info = extractPdfInfo(doc, item.href);
+        if (!info) throw new Error('No PDF on that page');
+        item.resolved = info;
+        return info;
+    }
+
+    async function getPdfBytes(info, job, report) {
+        let bytes = await fetchBinary(info.url, job, (loaded, total) => {
+            report(total ? 'Downloading ' + Math.round(loaded / total * 100) + '%' : 'Downloading ' + formatBytes(loaded));
+        });
+        job.check();
+        if (!looksLikePdf(bytes)) throw new Error('That link did not return a PDF');
+
+        let note = formatBytes(bytes.byteLength);
+        if (settings.quality === 'normal') {
+            try {
+                const small = await compressPdf(bytes, job, (n, total) => report('Compressing page ' + n + '/' + total));
+                if (small.byteLength < bytes.byteLength) {
+                    note = formatBytes(bytes.byteLength) + ' → ' + formatBytes(small.byteLength);
+                    bytes = small;
+                } else {
+                    note = formatBytes(bytes.byteLength) + ' (already small, kept original)';
+                }
+            } catch (e) {
+                if (e instanceof CancelledError) throw e;
+                note = formatBytes(bytes.byteLength) + ' (could not compress, kept original)';
+            }
+        }
+        return { bytes, note };
+    }
+
+    function saveBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+
+    async function runPool(items, limit, worker) {
+        let next = 0;
+        const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (next < items.length) {
+                const item = items[next++];
+                await worker(item);
+            }
+        });
+        await Promise.all(runners);
+    }
 
     function injectStyles() {
         if (document.getElementById('selfstudys-mod-styles')) return;
@@ -186,8 +567,645 @@
               50% { opacity: 1; transform: scale(1.2); filter: blur(0); }
               100% { opacity: 1; transform: scale(1); }
             }
+
+            /* --- SELECT-MULTIPLE TOGGLE --- */
+            .ss-batch-toggle {
+              display: inline-flex; align-items: center; gap: 10px;
+              min-width: 200px; justify-content: center;
+              padding: 12px 18px; border-radius: 14px; cursor: pointer;
+              font-family: inherit; font-size: 15px; font-weight: 600; line-height: 1; color: #f7f8f7;
+              background: rgba(17, 24, 39, 0.78);
+              backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+              border: 1px solid rgba(255, 255, 255, 0.14);
+              box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25);
+              transition: transform 0.2s ease, background 0.2s ease;
+            }
+            .ss-batch-toggle:hover { transform: translateY(-2px); background: rgba(17, 24, 39, 0.9); }
+            .ss-batch-toggle[aria-expanded="true"] { background: #ff5569; border-color: #ff5569; }
+            .ss-batch-toggle svg { width: 18px; height: 18px; }
+            .ss-batch-count {
+              min-width: 22px; height: 22px; padding: 0 6px; border-radius: 11px;
+              background: #fff; color: #111827; font-size: 12px; font-weight: 700;
+              display: none; align-items: center; justify-content: center;
+            }
+            .ss-batch-count.show { display: inline-flex; }
+
+            /* --- BATCH PANEL --- */
+            #ss-batch-panel {
+              width: min(400px, calc(100vw - 32px));
+              max-height: calc(100vh - 300px);
+              min-height: 280px;
+              display: none; flex-direction: column;
+              background: rgba(17, 20, 28, 0.92);
+              backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+              border: 1px solid rgba(255, 255, 255, 0.12);
+              border-radius: 18px;
+              box-shadow: 0 30px 60px -15px rgba(0, 0, 0, 0.6);
+              color: #e8eaf0; font-size: 13px; line-height: 1.35;
+              overflow: hidden;
+              transform-origin: bottom right;
+            }
+            #ss-batch-panel.open { display: flex; animation: ssb-pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.2); }
+            @keyframes ssb-pop { from { opacity: 0; transform: translateY(10px) scale(0.97); } to { opacity: 1; transform: none; } }
+            #ss-batch-panel * { box-sizing: border-box; font-family: inherit; }
+            #ss-batch-panel button { font-family: inherit; }
+            #ss-batch-panel :focus-visible, .ss-batch-toggle:focus-visible, .ss-inline-pick:focus-visible {
+              outline: 2px solid #ffb3bd; outline-offset: 2px;
+            }
+
+            .ssb-head { display: flex; align-items: center; gap: 8px; padding: 16px 16px 12px; }
+            .ssb-head-text { flex: 1; min-width: 0; }
+            .ssb-title { font-size: 16px; font-weight: 700; color: #fff; }
+            .ssb-sub { font-size: 12px; color: #9aa3b5; margin-top: 2px; }
+            .ssb-icon-btn {
+              width: 32px; height: 32px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.1);
+              background: rgba(255,255,255,0.05); color: #cfd5e2; cursor: pointer;
+              display: inline-flex; align-items: center; justify-content: center; padding: 0;
+            }
+            .ssb-icon-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+            .ssb-icon-btn svg { width: 16px; height: 16px; }
+
+            .ssb-options { display: grid; gap: 10px; padding: 0 16px 12px; }
+            .ssb-field { display: grid; grid-template-columns: 62px 1fr; align-items: center; gap: 10px; }
+            .ssb-label { font-size: 12px; color: #9aa3b5; }
+            .ssb-seg {
+              display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px;
+              background: rgba(255,255,255,0.06); border-radius: 12px;
+            }
+            .ssb-seg button {
+              border: 0; border-radius: 9px; padding: 7px 8px; cursor: pointer; text-align: left;
+              background: transparent; color: #cfd5e2; display: grid; gap: 2px;
+              transition: background 0.15s ease, color 0.15s ease;
+            }
+            .ssb-seg button b { font-size: 13px; font-weight: 700; }
+            .ssb-seg button small { font-size: 11px; color: #8d95a7; }
+            .ssb-seg button:hover { background: rgba(255,255,255,0.07); }
+            .ssb-seg button[aria-pressed="true"] { background: #f7f8f7; color: #111827; box-shadow: 0 2px 6px rgba(0,0,0,0.25); }
+            .ssb-seg button[aria-pressed="true"] small { color: #5b6375; }
+
+            .ssb-tools {
+              display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+              border-top: 1px solid rgba(255,255,255,0.08); border-bottom: 1px solid rgba(255,255,255,0.08);
+            }
+            .ssb-search {
+              flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px;
+              border: 1px solid rgba(255,255,255,0.12); background: rgba(0,0,0,0.25); color: #fff; font-size: 13px;
+            }
+            .ssb-search::placeholder { color: #7d8597; }
+
+            .ssb-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; white-space: nowrap; }
+            .ssb-check input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+            .ssb-box {
+              width: 18px; height: 18px; flex: none; border-radius: 5px;
+              border: 1.5px solid rgba(255,255,255,0.35); background: rgba(0,0,0,0.2);
+              display: inline-flex; align-items: center; justify-content: center;
+              transition: background 0.15s ease, border-color 0.15s ease;
+            }
+            .ssb-box::after {
+              content: ""; width: 9px; height: 5px; border-left: 2px solid #fff; border-bottom: 2px solid #fff;
+              transform: rotate(-45deg) translate(1px, -1px) scale(0); transition: transform 0.15s ease;
+            }
+            .ssb-check input:checked + .ssb-box { background: #ff5569; border-color: #ff5569; }
+            .ssb-check input:checked + .ssb-box::after { transform: rotate(-45deg) translate(1px, -1px) scale(1); }
+            .ssb-check input:indeterminate + .ssb-box { background: #ff5569; border-color: #ff5569; }
+            .ssb-check input:indeterminate + .ssb-box::after { border-left: 0; width: 8px; height: 0; transform: none; }
+            .ssb-check input:focus-visible + .ssb-box { outline: 2px solid #ffb3bd; outline-offset: 2px; }
+
+            .ssb-list { list-style: none; margin: 0; padding: 6px 8px; overflow-y: auto; flex: 1; min-height: 80px; }
+            .ssb-list::-webkit-scrollbar { width: 8px; }
+            .ssb-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 4px; }
+            .ssb-item { border-radius: 10px; }
+            .ssb-item:hover { background: rgba(255,255,255,0.05); }
+            .ssb-item > label { display: flex; align-items: flex-start; gap: 10px; padding: 8px; white-space: normal; width: 100%; }
+            .ssb-item .ssb-box { margin-top: 1px; }
+            .ssb-item-text { flex: 1; min-width: 0; }
+            .ssb-item-title { color: #f1f3f8; font-weight: 500; overflow-wrap: anywhere; }
+            .ssb-item-meta { color: #7d8597; font-size: 11px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .ssb-tag { display: inline-block; padding: 1px 6px; margin-right: 6px; border-radius: 5px; background: rgba(255,85,105,0.18); color: #ff9aa6; font-size: 10px; font-weight: 600; }
+            .ssb-item-title, .ssb-item-meta, .ssb-state { display: block; }
+            .ssb-state:empty { display: none; }
+            .ssb-state { font-size: 11px; margin-top: 3px; color: #9aa3b5; }
+            .ssb-item[data-state="working"] .ssb-state { color: #ffd479; }
+            .ssb-item[data-state="done"] .ssb-state { color: #6ee7a8; }
+            .ssb-item[data-state="error"] .ssb-state { color: #ff8a98; }
+            .ssb-empty { padding: 22px 16px; color: #9aa3b5; text-align: center; }
+
+            .ssb-foot { padding: 12px 16px 16px; border-top: 1px solid rgba(255,255,255,0.08); }
+            .ssb-progress { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.08); overflow: hidden; margin-bottom: 8px; }
+            .ssb-bar { height: 100%; width: 0; background: linear-gradient(90deg, #ff5569, #ff9a6b); transition: width 0.25s ease; }
+            .ssb-status { font-size: 12px; color: #9aa3b5; margin-bottom: 10px; min-height: 16px; }
+            .ssb-actions { display: flex; gap: 8px; }
+            .ssb-btn { flex: 1; height: 40px; border-radius: 11px; font-size: 14px; font-weight: 700; cursor: pointer; border: 0; }
+            .ssb-btn[hidden] { display: none; }
+            .ssb-primary { background: #ff5569; color: #fff; }
+            .ssb-primary:hover { background: #ff3d55; }
+            .ssb-primary:disabled { background: rgba(255,255,255,0.1); color: #7d8597; cursor: not-allowed; }
+            .ssb-ghost { background: rgba(255,255,255,0.08); color: #e8eaf0; flex: 0 0 96px; }
+            .ssb-ghost:hover { background: rgba(255,255,255,0.14); }
+
+            /* --- CHECKBOXES ADDED NEXT TO LINKS ON THE PAGE --- */
+            .ss-inline-pick {
+              display: inline-flex !important; align-items: center; justify-content: center;
+              width: 20px; height: 20px; margin: 0 8px 0 0; vertical-align: middle; flex: none;
+              border-radius: 5px; border: 2px solid #ff5569; background: #fff; cursor: pointer;
+              box-shadow: 0 1px 3px rgba(0,0,0,0.2); position: relative; z-index: 2;
+            }
+            .ss-inline-pick::after {
+              content: ""; width: 9px; height: 5px; border-left: 2px solid #fff; border-bottom: 2px solid #fff;
+              transform: rotate(-45deg) translate(1px, -1px) scale(0); transition: transform 0.15s ease;
+            }
+            .ss-inline-pick[aria-checked="true"] { background: #ff5569; }
+            .ss-inline-pick[aria-checked="true"]::after { transform: rotate(-45deg) translate(1px, -1px) scale(1); }
+            .ss-picked { outline: 2px dashed rgba(255, 85, 105, 0.7) !important; outline-offset: 2px; border-radius: 4px; }
+
+            /* --- TOAST --- */
+            #ss-toast {
+              max-width: min(360px, calc(100vw - 32px)); padding: 10px 14px; border-radius: 12px;
+              background: rgba(17, 20, 28, 0.92); color: #f1f3f8; font-size: 13px;
+              box-shadow: 0 10px 25px rgba(0,0,0,0.3); display: none;
+            }
+            #ss-toast.show { display: block; }
+
+            @media (max-width: 520px) {
+              #ss-widget-container { right: 16px; bottom: 16px; }
+              #ss-batch-panel { max-height: calc(100vh - 200px); min-height: 240px; }
+              #ss-widget-container.ssb-open .social-dock { display: none; }
+            }
+            @media (prefers-reduced-motion: reduce) {
+              #ss-batch-panel.open { animation: none; }
+              .ss-batch-toggle, .ssb-bar { transition: none; }
+            }
         `;
         document.head.appendChild(style);
+    }
+
+    /* =====================================================================
+     *  BATCH PANEL: pick many papers with checkboxes, then download
+     * ===================================================================== */
+    const ICONS = {
+        list: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 8 8 4"></polyline><polyline points="3 16 5 18 8 14"></polyline><line x1="12" y1="6" x2="21" y2="6"></line><line x1="12" y1="16" x2="21" y2="16"></line></svg>',
+        close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>',
+        rescan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>'
+    };
+
+    const EXCLUDED_PATHS = /\/(login|logout|register|signup|sign-up|signin|sign-in|contact|contact-us|about|about-us|privacy|privacy-policy|terms|terms-and-conditions|disclaimer|advertise|advertise-with-us|careers|sitemap|search|cart|account|profile|faq|faqs)(\/|\.html?|$)/i;
+    const SKIP_CONTAINERS = '#ss-widget-container, header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"], .navbar, .breadcrumb, .footer';
+
+    const batch = {
+        items: [],
+        byHref: new Map(),
+        nextId: 1,
+        filter: '',
+        open: false,
+        busy: false,
+        job: null,
+        els: {}
+    };
+
+    function linkLabel(a) {
+        let text = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text) text = (a.getAttribute('title') || '').trim();
+        if (!text) {
+            const img = a.querySelector('img[alt]');
+            if (img) text = img.getAttribute('alt').trim();
+        }
+        return text.length > 140 ? text.slice(0, 137) + '…' : text;
+    }
+
+    function scanPageLinks() {
+        const here = location.href.split('#')[0];
+        const found = [];
+        const seen = new Map();
+        const consider = (strict) => {
+            document.querySelectorAll('a[href]').forEach(a => {
+                if (a.closest('#ss-widget-container')) return;
+                if (strict && a.closest(SKIP_CONTAINERS)) return;
+                const raw = a.getAttribute('href');
+                if (!raw || raw.charAt(0) === '#' || /^(javascript|mailto|tel|whatsapp):/i.test(raw)) return;
+                let url;
+                try { url = new URL(raw, location.href); } catch (e) { return; }
+                if (!/^https?:$/.test(url.protocol)) return;
+                url.hash = '';
+                const href = url.href;
+                if (href === here) return;
+                const direct = isPdfUrl(url);
+                if (!direct) {
+                    if (url.hostname !== location.hostname) return;
+                    if (url.pathname === '/' || EXCLUDED_PATHS.test(url.pathname)) return;
+                    if (/\.(jpe?g|png|gif|webp|svg|css|js|zip|rar|mp4|mp3|xml|json)$/i.test(url.pathname)) return;
+                }
+                const title = linkLabel(a);
+                if (!title) return;
+                if (seen.has(href)) { seen.get(href).anchors.push(a); return; }
+                const entry = { href, title, direct, anchors: [a] };
+                seen.set(href, entry);
+                found.push(entry);
+            });
+        };
+        consider(true);
+        if (!found.length) consider(false);   // page has no <main>-style content? look everywhere
+        return found;
+    }
+
+    function refreshItems() {
+        const old = batch.byHref;
+        const items = [];
+        const map = new Map();
+
+        // The paper open on this page (if any) comes first
+        const current = extractPdfInfo(document, location.href);
+        if (current) {
+            const key = location.href.split('#')[0];
+            const it = old.get(key) || { id: batch.nextId++, href: key, direct: false, checked: false, state: 'idle', note: '' };
+            it.current = true;
+            it.info = current;
+            it.title = current.name.replace(/\.pdf$/i, '');
+            it.anchors = [];
+            items.push(it);
+            map.set(key, it);
+        }
+
+        scanPageLinks().forEach(f => {
+            if (map.has(f.href)) return;
+            const it = old.get(f.href) || { id: batch.nextId++, href: f.href, direct: f.direct, checked: false, state: 'idle', note: '' };
+            it.title = f.title;
+            it.anchors = f.anchors;
+            items.push(it);
+            map.set(f.href, it);
+        });
+
+        batch.items = items;
+        batch.byHref = map;
+    }
+
+    /* ---- checkboxes placed next to links on the page itself ---- */
+    function removeInlinePicks() {
+        document.querySelectorAll('.ss-inline-pick').forEach(el => el.remove());
+        document.querySelectorAll('.ss-picked').forEach(el => el.classList.remove('ss-picked'));
+    }
+
+    function addInlinePicks() {
+        removeInlinePicks();
+        batch.items.forEach(it => (it.anchors || []).forEach(a => {
+            const pick = document.createElement('span');
+            pick.className = 'ss-inline-pick';
+            pick.setAttribute('role', 'checkbox');
+            pick.setAttribute('aria-label', 'Add "' + it.title + '" to batch download');
+            pick.title = 'Add to batch download';
+            pick.tabIndex = 0;
+            pick.dataset.ssId = String(it.id);
+            a.insertBefore(pick, a.firstChild);
+        }));
+        syncInlinePicks();
+    }
+
+    function syncInlinePicks() {
+        document.querySelectorAll('.ss-inline-pick').forEach(pick => {
+            const it = batch.items.find(i => String(i.id) === pick.dataset.ssId);
+            const on = !!(it && it.checked);
+            pick.setAttribute('aria-checked', on ? 'true' : 'false');
+            if (pick.parentElement) pick.parentElement.classList.toggle('ss-picked', on);
+        });
+    }
+
+    function onInlinePick(e) {
+        const pick = e.target && e.target.closest && e.target.closest('.ss-inline-pick');
+        if (!pick) return;
+        if (e.type === 'keydown' && e.key !== ' ' && e.key !== 'Enter') return;
+        e.preventDefault();            // don't follow the link
+        e.stopImmediatePropagation();  // don't trigger the site's own click handlers
+        if (batch.busy) return;
+        const it = batch.items.find(i => String(i.id) === pick.dataset.ssId);
+        if (!it) return;
+        it.checked = !it.checked;
+        renderList();
+    }
+    document.addEventListener('click', onInlinePick, true);
+    document.addEventListener('keydown', onInlinePick, true);
+
+    /* ---- panel rendering ---- */
+    function visibleItems() {
+        const f = batch.filter.trim().toLowerCase();
+        if (!f) return batch.items;
+        return batch.items.filter(it => (it.title + ' ' + it.href).toLowerCase().indexOf(f) !== -1);
+    }
+
+    function prettyPath(href) {
+        try {
+            const u = new URL(href);
+            return decodeURIComponent(u.pathname);
+        } catch (e) { return href; }
+    }
+
+    function renderList() {
+        const els = batch.els;
+        if (!els.list) return;
+        const items = visibleItems();
+        if (!batch.items.length) {
+            els.list.innerHTML = '<li class="ssb-empty">No paper links found here. Open a page that lists papers or chapters, then press Rescan.</li>';
+        } else if (!items.length) {
+            els.list.innerHTML = '<li class="ssb-empty">Nothing matches that filter.</li>';
+        } else {
+            els.list.innerHTML = items.map(it => {
+                const tag = it.current ? '<span class="ssb-tag">This page</span>'
+                    : it.direct ? '<span class="ssb-tag">PDF</span>' : '';
+                return '<li class="ssb-item" data-id="' + it.id + '" data-state="' + it.state + '">' +
+                    '<label class="ssb-check">' +
+                    '<input type="checkbox"' + (it.checked ? ' checked' : '') + (batch.busy ? ' disabled' : '') + '>' +
+                    '<span class="ssb-box"></span>' +
+                    '<span class="ssb-item-text">' +
+                    '<span class="ssb-item-title">' + escapeHtml(it.title) + '</span>' +
+                    '<span class="ssb-item-meta">' + tag + escapeHtml(prettyPath(it.href)) + '</span>' +
+                    '<span class="ssb-state">' + escapeHtml(it.note || '') + '</span>' +
+                    '</span></label></li>';
+            }).join('');
+        }
+        updateSummary();
+    }
+
+    function updateItemRow(it) {
+        const li = batch.els.list && batch.els.list.querySelector('.ssb-item[data-id="' + it.id + '"]');
+        if (!li) return;
+        li.dataset.state = it.state;
+        const state = li.querySelector('.ssb-state');
+        if (state) state.textContent = it.note || '';
+        const box = li.querySelector('input');
+        if (box) box.checked = !!it.checked;
+    }
+
+    function updateSummary() {
+        const els = batch.els;
+        if (!els.panel) return;
+        const selected = batch.items.filter(i => i.checked).length;
+        els.sub.textContent = selected + ' of ' + batch.items.length + ' selected';
+        els.count.textContent = String(selected);
+        els.count.classList.toggle('show', selected > 0);
+
+        const noun = selected === 1 ? 'file' : 'files';
+        els.start.textContent = batch.busy ? 'Working…'
+            : !selected ? 'Tick files to download'
+            : settings.saveAs === 'zip' ? 'Download ' + selected + ' ' + noun + ' as ZIP'
+            : 'Download ' + selected + ' ' + noun;
+        els.start.disabled = batch.busy || !selected;
+        els.cancel.hidden = !batch.busy;
+
+        const vis = visibleItems();
+        const visChecked = vis.filter(i => i.checked).length;
+        els.all.checked = vis.length > 0 && visChecked === vis.length;
+        els.all.indeterminate = visChecked > 0 && visChecked < vis.length;
+        els.all.disabled = batch.busy || !vis.length;
+
+        els.panel.querySelectorAll('.ssb-seg button').forEach(b => {
+            const key = b.parentElement.dataset.setting;
+            b.setAttribute('aria-pressed', settings[key] === b.dataset.value ? 'true' : 'false');
+            b.disabled = batch.busy;
+        });
+        els.rescan.disabled = batch.busy;
+        syncInlinePicks();
+    }
+
+    function setProgress(fraction) {
+        if (batch.els.bar) batch.els.bar.style.width = Math.max(0, Math.min(1, fraction)) * 100 + '%';
+    }
+
+    function setStatus(text) {
+        if (batch.els.status) batch.els.status.textContent = text;
+    }
+
+    function setPanelOpen(open) {
+        const els = batch.els;
+        batch.open = open;
+        els.panel.classList.toggle('open', open);
+        els.toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (els.panel.parentElement) els.panel.parentElement.classList.toggle('ssb-open', open);
+        if (open) {
+            if (!batch.busy) {
+                removeInlinePicks();
+                refreshItems();
+            }
+            addInlinePicks();
+            renderList();
+        } else {
+            removeInlinePicks();
+        }
+    }
+
+    function zipFileName(count) {
+        const base = cleanFileName(pageBaseName(document)).replace(/\.pdf$/i, '');
+        return base + ' (' + count + ' PDF' + (count === 1 ? '' : 's') + ').zip';
+    }
+
+    async function startBatch() {
+        const items = batch.items.filter(i => i.checked);
+        if (!items.length || batch.busy) return;
+
+        const job = createJob();
+        batch.job = job;
+        batch.busy = true;
+
+        const useZip = settings.saveAs === 'zip' && typeof JSZip !== 'undefined';
+        const zip = useZip ? new JSZip() : null;
+        const used = new Set();
+        let done = 0, ok = 0, failed = 0;
+
+        batch.items.forEach(it => { if (!it.checked) { it.state = 'idle'; it.note = ''; } });
+        items.forEach(it => { it.state = 'queued'; it.note = 'Waiting…'; });
+        renderList();
+        setProgress(0);
+        setStatus(settings.saveAs === 'zip' && !useZip
+            ? 'ZIP support did not load, so files will be saved one by one.'
+            : 'Starting ' + items.length + ' download' + (items.length === 1 ? '' : 's') + '…');
+
+        await runPool(items, 2, async (it) => {
+            if (job.cancelled) { it.state = 'idle'; it.note = 'Cancelled'; updateItemRow(it); return; }
+            const report = (text) => { it.state = 'working'; it.note = text; updateItemRow(it); };
+            try {
+                report('Finding the PDF…');
+                const info = await resolveItem(it, job);
+                const result = await getPdfBytes(info, job, report);
+                job.check();
+                const name = uniqueName(info.name, used);
+                if (zip) {
+                    zip.file(name, result.bytes, { binary: true });
+                    it.note = 'Added to ZIP: ' + result.note;
+                } else {
+                    saveBlob(new Blob([result.bytes], { type: 'application/pdf' }), name);
+                    it.note = 'Saved: ' + result.note;
+                    await sleep(600);   // browsers block bursts of downloads
+                }
+                ok++;
+                it.state = 'done';
+            } catch (e) {
+                if (e instanceof CancelledError || job.cancelled) {
+                    it.state = 'idle';
+                    it.note = 'Cancelled';
+                } else {
+                    failed++;
+                    it.state = 'error';
+                    it.note = (e && e.message) || 'Download failed';
+                }
+            } finally {
+                done++;
+                setProgress(done / items.length * (zip ? 0.9 : 1));
+                if (!job.cancelled) setStatus(done + ' of ' + items.length + ' processed');
+                updateItemRow(it);
+            }
+        });
+
+        let zipError = '';
+        if (zip && ok && !job.cancelled) {
+            setStatus('Building the ZIP…');
+            try {
+                const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' },
+                    meta => setProgress(0.9 + meta.percent / 1000));
+                if (!job.cancelled) saveBlob(blob, zipFileName(ok));
+            } catch (e) {
+                zipError = (e && e.message) || 'unknown error';
+            }
+        }
+
+        batch.busy = false;
+        batch.job = null;
+        // Finished files are un-ticked so a retry only re-runs the failures
+        items.forEach(it => { if (it.state === 'done') it.checked = false; });
+
+        if (job.cancelled) {
+            setProgress(0);
+            setStatus(zip ? 'Cancelled. No ZIP was saved.' : 'Cancelled. ' + ok + ' file' + (ok === 1 ? ' was' : 's were') + ' already saved.');
+        } else if (zipError) {
+            setStatus('Could not build the ZIP (' + zipError + '). Switch "Save as" to Files and try again.');
+        } else if (!ok) {
+            setStatus('Nothing was downloaded. The failed files are still ticked, so you can try again.');
+        } else {
+            setProgress(1);
+            const what = zip ? ok + ' file' + (ok === 1 ? '' : 's') + ' saved in one ZIP.' : ok + ' file' + (ok === 1 ? '' : 's') + ' saved.';
+            setStatus(failed ? what + ' ' + failed + ' failed and ' + (failed === 1 ? 'is' : 'are') + ' still ticked for a retry.' : 'Done. ' + what);
+        }
+        renderList();
+    }
+
+    function buildPanel() {
+        const panel = document.createElement('div');
+        panel.id = 'ss-batch-panel';
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-label', 'Download several files');
+        panel.innerHTML = `
+            <div class="ssb-head">
+                <div class="ssb-head-text">
+                    <div class="ssb-title">Download several files</div>
+                    <div class="ssb-sub" data-ref="sub"></div>
+                </div>
+                <button type="button" class="ssb-icon-btn" data-ref="rescan" title="Scan this page again" aria-label="Scan this page again">${ICONS.rescan}</button>
+                <button type="button" class="ssb-icon-btn" data-act="close" title="Close" aria-label="Close">${ICONS.close}</button>
+            </div>
+            <div class="ssb-options">
+                <div class="ssb-field">
+                    <span class="ssb-label">Quality</span>
+                    <div class="ssb-seg" data-setting="quality" role="group" aria-label="Quality">
+                        <button type="button" data-value="hd"><b>HD</b><small>Original file</small></button>
+                        <button type="button" data-value="normal"><b>Normal</b><small>Smaller, compressed</small></button>
+                    </div>
+                </div>
+                <div class="ssb-field">
+                    <span class="ssb-label">Save as</span>
+                    <div class="ssb-seg" data-setting="saveAs" role="group" aria-label="Save as">
+                        <button type="button" data-value="zip"><b>ZIP</b><small>One archive</small></button>
+                        <button type="button" data-value="files"><b>Files</b><small>Separate PDFs</small></button>
+                    </div>
+                </div>
+            </div>
+            <div class="ssb-tools">
+                <label class="ssb-check"><input type="checkbox" data-ref="all"><span class="ssb-box"></span>All</label>
+                <input class="ssb-search" type="search" placeholder="Filter by name" aria-label="Filter by name" data-ref="filter">
+            </div>
+            <ul class="ssb-list" data-ref="list"></ul>
+            <div class="ssb-foot">
+                <div class="ssb-progress"><div class="ssb-bar" data-ref="bar"></div></div>
+                <div class="ssb-status" data-ref="status" aria-live="polite">Tick papers here, or use the checkboxes added next to links on the page.</div>
+                <div class="ssb-actions">
+                    <button type="button" class="ssb-btn ssb-ghost" data-ref="cancel" hidden>Cancel</button>
+                    <button type="button" class="ssb-btn ssb-primary" data-ref="start">Tick files to download</button>
+                </div>
+            </div>
+        `;
+
+        const els = batch.els;
+        els.panel = panel;
+        batch.open = false;
+        panel.querySelectorAll('[data-ref]').forEach(el => { els[el.dataset.ref] = el; });
+
+        panel.querySelector('[data-act="close"]').addEventListener('click', () => { setPanelOpen(false); els.toggle.focus(); });
+        els.rescan.addEventListener('click', () => {
+            if (batch.busy) return;
+            removeInlinePicks();
+            refreshItems();
+            addInlinePicks();
+            renderList();
+            setStatus('Found ' + batch.items.length + ' link' + (batch.items.length === 1 ? '' : 's') + ' on this page.');
+        });
+        panel.querySelectorAll('.ssb-seg').forEach(seg => seg.addEventListener('click', e => {
+            const btn = e.target.closest('button');
+            if (!btn || batch.busy) return;
+            settings[seg.dataset.setting] = btn.dataset.value;
+            store.set(seg.dataset.setting, btn.dataset.value);
+            updateSummary();
+        }));
+        els.all.addEventListener('change', () => {
+            visibleItems().forEach(it => { it.checked = els.all.checked; });
+            renderList();
+        });
+        els.filter.addEventListener('input', () => { batch.filter = els.filter.value; renderList(); });
+        els.list.addEventListener('change', e => {
+            const li = e.target.closest('.ssb-item');
+            if (!li) return;
+            const it = batch.items.find(i => String(i.id) === li.dataset.id);
+            if (it) { it.checked = e.target.checked; updateSummary(); }
+        });
+        els.start.addEventListener('click', startBatch);
+        els.cancel.addEventListener('click', () => {
+            if (batch.job) { batch.job.cancel(); setStatus('Cancelling…'); }
+        });
+        panel.addEventListener('keydown', e => {
+            if (e.key === 'Escape') { setPanelOpen(false); els.toggle.focus(); }
+        });
+        return panel;
+    }
+
+    /* ---- small status bubble for the single Download button ---- */
+    let toastTimer = null;
+    function showToast(text, hideAfter) {
+        const toast = document.getElementById('ss-toast');
+        if (!toast) return;
+        toast.textContent = text;
+        toast.classList.add('show');
+        clearTimeout(toastTimer);
+        if (hideAfter) toastTimer = setTimeout(() => toast.classList.remove('show'), hideAfter);
+    }
+
+    async function downloadCurrentPage() {
+        const info = extractPdfInfo(document, location.href);
+        if (!info) {
+            alert('Could not find the hidden PDF link on this specific page.');
+            return;
+        }
+        const job = createJob();
+        try {
+            showToast(settings.quality === 'normal' ? 'Downloading (Normal quality)…' : 'Downloading (HD)…');
+            const result = await getPdfBytes(info, job, text => showToast(text));
+            saveBlob(new Blob([result.bytes], { type: 'application/pdf' }), info.name);
+            showToast('Saved ' + info.name + ' (' + result.note + ')', 5000);
+        } catch (e) {
+            // Could not read the file ourselves: hand the link to the browser instead
+            showToast('Could not fetch the file directly (' + ((e && e.message) || 'error') + '). Opening it in a new tab.', 6000);
+            const link = document.createElement('a');
+            link.href = info.url;
+            link.download = info.name;
+            link.target = '_blank';
+            link.rel = 'noopener';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        }
     }
 
     function injectUI() {
@@ -248,72 +1266,33 @@
             </div>
         `;
 
-        // The download logic with bulletproof regex
+        // Wait for the take-off animation, then download (respects the HD / Normal choice)
         dlBtn.addEventListener('mousedown', function() {
-            setTimeout(() => {
-                let pdfUrl = '';
-                let pdfName = 'SelfStudys_Document';
-
-                const scripts = document.getElementsByTagName('script');
-                for (let i = 0; i < scripts.length; i++) {
-                    const scriptContent = scripts[i].innerHTML;
-
-                    // 1. Get the URL
-                    if (!pdfUrl) {
-                        const match = scriptContent.match(/var\s+pdfPath\s*=\s*["']([^"']+)["']/i);
-                        if (match && match[1]) {
-                            pdfUrl = match[1];
-                        } else {
-                            const fallbackMatch = scriptContent.match(/(https?:\/\/[^\s"']+sitepdfs\/[a-zA-Z0-9]+)/i);
-                            if (fallbackMatch && fallbackMatch[1]) {
-                                pdfUrl = fallbackMatch[1];
-                            }
-                        }
-                    }
-
-                    // 2. Safely get the Name (Avoiding jqXHR AJAX errors)
-                    if (pdfName === 'SelfStudys_Document') {
-                        // Check Adobe First
-                        const adobeNameMatch = scriptContent.match(/fileName:\s*["']([^"']+)["']/i);
-                        if (adobeNameMatch && adobeNameMatch[1]) {
-                            pdfName = adobeNameMatch[1];
-                        }
-                        // If not Adobe, safely check for Normal Embed ONLY inside the apiData object
-                        else {
-                            const apiDataMatch = scriptContent.match(/apiData\s*=\s*\{[\s\S]*?title\s*:\s*["']([^"']+)["']/i);
-                            if (apiDataMatch && apiDataMatch[1]) {
-                                pdfName = apiDataMatch[1];
-                            }
-                        }
-                    }
-                }
-
-                // Ultimate fallback to browser tab title
-                if (pdfName === 'SelfStudys_Document' && document.title) {
-                    pdfName = document.title.split('|')[0].trim();
-                }
-
-                // Clean and trigger download
-                if (pdfUrl) {
-                    pdfName = pdfName.replace(/[\/\\?%*:|"<>]/g, '-');
-                    if (!pdfName.toLowerCase().endsWith('.pdf')) {
-                        pdfName += '.pdf';
-                    }
-
-                    const link = document.createElement('a');
-                    link.href = pdfUrl;
-                    link.download = pdfName;
-                    document.body.appendChild(link);
-                    link.click();
-                    document.body.removeChild(link);
-                } else {
-                    alert('Could not find the hidden PDF link on this specific page.');
-                }
-            }, 800);
+            setTimeout(downloadCurrentPage, 800);
         });
 
+        // 3. "Select multiple" toggle + batch panel + status bubble
+        const batchToggle = document.createElement('button');
+        batchToggle.type = 'button';
+        batchToggle.className = 'ss-batch-toggle';
+        batchToggle.setAttribute('aria-expanded', 'false');
+        batchToggle.setAttribute('aria-controls', 'ss-batch-panel');
+        batchToggle.innerHTML = ICONS.list + '<span>Select multiple</span><span class="ss-batch-count" aria-label="files selected">0</span>';
+        batch.els.toggle = batchToggle;
+        batch.els.count = batchToggle.querySelector('.ss-batch-count');
+        batchToggle.addEventListener('click', () => setPanelOpen(!batch.open));
+
+        const panel = buildPanel();
+
+        const toast = document.createElement('div');
+        toast.id = 'ss-toast';
+        toast.setAttribute('role', 'status');
+
         // Append to container, then container to body
+        container.appendChild(panel);
+        container.appendChild(toast);
         container.appendChild(dock);
+        container.appendChild(batchToggle);
         container.appendChild(dlBtn);
         document.body.appendChild(container);
     }

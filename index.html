@@ -3,877 +3,533 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SelfStudys PDF Downloader</title>
+<title>SelfStudys Downloader: save papers from selfstudys.com, one or many at a time</title>
+<meta name="description" content="A free Tampermonkey userscript that saves PDFs from selfstudys.com with their real names. Tick several papers and get them as one ZIP or separate files, in HD or a smaller Normal copy.">
+<meta name="theme-color" content="#fff6f8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:ital,wght@0,400;0,500;0,600;1,400&family=Barlow+Condensed:wght@500;700;800&family=Caveat:wght@600&display=swap" rel="stylesheet">
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&family=Syne:wght@400;700;800&display=swap');
-
+  /* Tokens ---------------------------------------------------------------
+     Paper and drop-out ink of an OMR answer sheet, filled in with an HB pencil. */
   :root {
-    --green: #00ff88;
-    --green-dim: #00cc6a;
-    --green-glow: rgba(0,255,136,0.15);
-    --bg: #080c0a;
-    --bg2: #0d1410;
-    --bg3: #111a14;
-    --border: rgba(0,255,136,0.18);
-    --text: #c8d8cc;
-    --text-dim: #5a7060;
-    --red: #ff4455;
+    --paper: #fff6f8;       /* tinted sheet */
+    --card: #ffffff;
+    --ink: #c2255c;         /* pre-printed form ink */
+    --ink-deep: #6b0f33;    /* headings */
+    --rule: #f3c4d2;        /* printed hairlines */
+    --graphite: #2a2b30;    /* pencil + body text */
+    --graphite-soft: #5d5f68;
+    --ok: #1f7a4d;
+
+    --display: "Barlow Condensed", "Arial Narrow", sans-serif;
+    --body: "Barlow", "Segoe UI", system-ui, sans-serif;
+    --hand: "Caveat", "Bradley Hand", cursive;
+
+    --measure: 62ch;
+    --gutter: clamp(20px, 4vw, 48px);
   }
 
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-
-  html { scroll-behavior: smooth; }
-
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
   body {
-    background: var(--bg);
-    color: var(--text);
-    font-family: 'JetBrains Mono', monospace;
-    overflow-x: hidden;
-    cursor: none;
+    margin: 0;
+    background: var(--paper);
+    color: var(--graphite);
+    font: 400 18px/1.6 var(--body);
+    text-rendering: optimizeLegibility;
   }
+  img, svg { display: block; max-width: 100%; }
+  a { color: var(--ink); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  a:hover { color: var(--ink-deep); }
+  :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 4px; }
 
-  /* ── CUSTOM CURSOR ── */
-  #cursor {
-    width: 10px; height: 10px;
-    background: var(--green);
-    border-radius: 50%;
-    position: fixed;
-    pointer-events: none;
-    z-index: 9999;
-    transform: translate(-50%,-50%);
-    transition: transform 0.08s, width 0.2s, height 0.2s, opacity 0.2s;
-    box-shadow: 0 0 12px var(--green), 0 0 30px rgba(0,255,136,0.4);
-  }
-  #cursor-ring {
-    width: 32px; height: 32px;
-    border: 1px solid rgba(0,255,136,0.5);
-    border-radius: 50%;
-    position: fixed;
-    pointer-events: none;
-    z-index: 9998;
-    transform: translate(-50%,-50%);
-    transition: transform 0.18s ease, width 0.25s, height 0.25s;
-  }
-  body:has(a:hover) #cursor, body:has(button:hover) #cursor {
-    width: 20px; height: 20px;
-    background: transparent;
-    border: 1.5px solid var(--green);
-  }
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 0 var(--gutter); }
 
-  /* ── CANVAS BG ── */
-  #bg-canvas {
-    position: fixed;
-    top: 0; left: 0;
-    width: 100%; height: 100%;
-    z-index: 0;
-    opacity: 0.4;
-  }
-
-  /* ── SCANLINES ── */
-  body::after {
-    content: '';
-    position: fixed;
-    inset: 0;
-    background: repeating-linear-gradient(
-      0deg,
-      transparent,
-      transparent 2px,
-      rgba(0,0,0,0.08) 2px,
-      rgba(0,0,0,0.08) 4px
-    );
-    pointer-events: none;
-    z-index: 1000;
-  }
-
-  /* ── LAYOUT ── */
-  .wrapper {
-    position: relative;
-    z-index: 1;
-    max-width: 820px;
-    margin: 0 auto;
-    padding: 0 28px 120px;
-  }
-
-  /* ── HERO ── */
-  .hero {
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    padding: 80px 0 40px;
-    position: relative;
-  }
-
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 6px 16px;
-    font-size: 11px;
-    color: var(--green);
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    margin-bottom: 36px;
-    opacity: 0;
-    animation: fadeUp 0.6s 0.3s forwards;
-    width: fit-content;
-  }
-  .badge::before {
-    content: '';
-    width: 6px; height: 6px;
-    background: var(--green);
-    border-radius: 50%;
-    box-shadow: 0 0 8px var(--green);
-    animation: pulse 1.5s infinite;
-  }
-
-  @keyframes pulse {
-    0%,100% { opacity: 1; }
-    50% { opacity: 0.3; }
-  }
-
-  .hero-title {
-    font-family: 'Syne', sans-serif;
-    font-size: clamp(42px, 7vw, 88px);
+  h1, h2, h3 {
+    font-family: var(--display);
+    color: var(--ink-deep);
     font-weight: 800;
-    line-height: 1;
-    color: #fff;
-    margin-bottom: 8px;
-    opacity: 0;
-    animation: fadeUp 0.7s 0.5s forwards;
+    line-height: 1.02;
+    letter-spacing: -0.01em;
+    margin: 0;
+  }
+  h2 { font-size: clamp(34px, 4.6vw, 52px); }
+  h3 { font-size: 26px; font-weight: 700; line-height: 1.1; }
+  p { margin: 0 0 1em; max-width: var(--measure); }
+
+  /* Header ---------------------------------------------------------------- */
+  .top {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding-top: 22px; padding-bottom: 22px;
+  }
+  .brand {
+    display: inline-flex; align-items: center; gap: 10px;
+    font: 700 22px/1 var(--display); color: var(--ink-deep); text-decoration: none;
+  }
+  .brand-mark { width: 30px; height: 30px; }
+  .top-links { display: flex; align-items: center; gap: 22px; font-weight: 500; font-size: 16px; }
+  .top-links a { color: var(--graphite); text-decoration: none; }
+  .top-links a:hover { color: var(--ink); }
+
+  /* Buttons --------------------------------------------------------------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+    min-height: 52px; padding: 0 26px; border-radius: 999px;
+    font: 600 18px/1 var(--body); text-decoration: none; cursor: pointer;
+    border: 2px solid var(--ink); transition: background-color .15s, color .15s, transform .15s;
+  }
+  .btn-solid { background: var(--ink); color: #fff; }
+  .btn-solid:hover { background: var(--ink-deep); border-color: var(--ink-deep); color: #fff; }
+  .btn-line { background: transparent; color: var(--ink); }
+  .btn-line:hover { background: #fff; color: var(--ink-deep); }
+  .btn:active { transform: translateY(1px); }
+  .btn svg { width: 20px; height: 20px; }
+  .btn-small { min-height: 40px; padding: 0 18px; font-size: 15px; }
+
+  /* Hero ------------------------------------------------------------------ */
+  .hero {
+    display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 500px);
+    gap: clamp(32px, 6vw, 80px); align-items: center;
+    padding-top: clamp(24px, 5vw, 56px); padding-bottom: clamp(56px, 8vw, 104px);
+  }
+  .hero h1 {
+    font-size: clamp(52px, 6.2vw, 100px);
+    line-height: .9;
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+  }
+  .hero h1 .line { display: block; }
+  .hero-lede { font-size: 21px; line-height: 1.55; margin: 28px 0 32px; max-width: 34ch; color: var(--graphite); }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  .hero-note { margin-top: 18px; font-size: 15px; color: var(--graphite-soft); }
+
+  /* The answer sheet (interactive preview) ------------------------------ */
+  .sheet {
     position: relative;
-  }
-
-  .glitch {
-    position: relative;
-    display: inline-block;
-    color: var(--green);
-  }
-  .glitch::before, .glitch::after {
-    content: attr(data-text);
-    position: absolute;
-    top: 0; left: 0;
-    width: 100%;
-    height: 100%;
-  }
-  .glitch::before {
-    color: #ff4455;
-    animation: glitch1 3.5s infinite;
-    clip-path: polygon(0 0, 100% 0, 100% 45%, 0 45%);
-  }
-  .glitch::after {
-    color: #00cfff;
-    animation: glitch2 3.5s infinite;
-    clip-path: polygon(0 55%, 100% 55%, 100% 100%, 0 100%);
-  }
-
-  @keyframes glitch1 {
-    0%,90%,100% { transform: translate(0); opacity: 0; }
-    91% { transform: translate(-3px, 1px); opacity: 0.8; }
-    93% { transform: translate(3px, -1px); opacity: 0.8; }
-    95% { transform: translate(-3px, 1px); opacity: 0.8; }
-    97% { transform: translate(0); opacity: 0; }
-  }
-  @keyframes glitch2 {
-    0%,92%,100% { transform: translate(0); opacity: 0; }
-    93% { transform: translate(3px, 2px); opacity: 0.7; }
-    95% { transform: translate(-3px, -2px); opacity: 0.7; }
-    97% { transform: translate(2px, 1px); opacity: 0.7; }
-    99% { transform: translate(0); opacity: 0; }
-  }
-
-  .hero-sub {
-    font-size: 14px;
-    color: var(--text-dim);
-    line-height: 1.8;
-    max-width: 520px;
-    margin: 24px 0 48px;
-    opacity: 0;
-    animation: fadeUp 0.7s 0.8s forwards;
-  }
-  .hero-sub strong { color: var(--text); font-weight: 400; }
-
-  .hero-cta {
-    display: flex;
-    gap: 16px;
-    flex-wrap: wrap;
-    opacity: 0;
-    animation: fadeUp 0.7s 1s forwards;
-  }
-
-  .btn-primary {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    background: var(--green);
-    color: #050905;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13px;
-    font-weight: 700;
-    padding: 14px 28px;
-    border-radius: 4px;
-    text-decoration: none;
-    letter-spacing: 0.05em;
-    border: none;
-    cursor: none;
-    position: relative;
-    overflow: hidden;
-    transition: box-shadow 0.3s;
-  }
-  .btn-primary::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.25), transparent);
-    transform: translateX(-100%);
-    transition: transform 0.5s;
-  }
-  .btn-primary:hover { box-shadow: 0 0 30px rgba(0,255,136,0.5), 0 0 60px rgba(0,255,136,0.2); }
-  .btn-primary:hover::before { transform: translateX(100%); }
-
-  .btn-ghost {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: transparent;
-    color: var(--text);
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13px;
-    padding: 14px 28px;
-    border-radius: 4px;
-    text-decoration: none;
-    border: 1px solid var(--border);
-    cursor: none;
-    transition: border-color 0.3s, color 0.3s, box-shadow 0.3s;
-  }
-  .btn-ghost:hover {
-    border-color: var(--green);
-    color: var(--green);
-    box-shadow: inset 0 0 20px rgba(0,255,136,0.05);
-  }
-
-  /* ── TERMINAL BLOCK ── */
-  .terminal {
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
-    margin: 60px 0 80px;
-    opacity: 0;
-    animation: fadeUp 0.7s 1.3s forwards;
-    box-shadow: 0 0 40px rgba(0,255,136,0.05);
-  }
-  .terminal-header {
-    background: var(--bg3);
-    padding: 12px 16px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    border-bottom: 1px solid var(--border);
-  }
-  .dot { width: 10px; height: 10px; border-radius: 50%; }
-  .dot-r { background: #ff5f57; }
-  .dot-y { background: #febc2e; }
-  .dot-g { background: #28c840; }
-  .terminal-title {
-    margin-left: 8px;
-    font-size: 11px;
-    color: var(--text-dim);
-    letter-spacing: 0.05em;
-  }
-  .terminal-body { padding: 20px 24px; font-size: 13px; line-height: 2.2; }
-  .t-prompt { color: var(--green); }
-  .t-cmd { color: #fff; }
-  .t-comment { color: var(--text-dim); }
-  .t-out { color: var(--text); padding-left: 16px; }
-  .t-success { color: var(--green); padding-left: 16px; }
-  .t-cursor {
-    display: inline-block;
-    width: 8px; height: 14px;
-    background: var(--green);
-    vertical-align: text-bottom;
-    animation: blink 1s step-end infinite;
-  }
-  @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: 0; } }
-
-  /* ── SECTION HEADINGS ── */
-  .section-label {
-    font-size: 11px;
-    color: var(--green);
-    letter-spacing: 0.15em;
-    text-transform: uppercase;
-    margin-bottom: 12px;
-  }
-  .section-title {
-    font-family: 'Syne', sans-serif;
-    font-size: clamp(28px, 4vw, 40px);
-    font-weight: 700;
-    color: #fff;
-    line-height: 1.2;
-    margin-bottom: 40px;
-  }
-
-  /* ── STEPS ── */
-  .steps { display: flex; flex-direction: column; gap: 2px; }
-
-  .step {
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
-    transition: border-color 0.3s;
-    opacity: 0;
-    transform: translateX(-20px);
-  }
-  .step.visible {
-    animation: slideIn 0.5s forwards;
-  }
-  .step:hover { border-color: rgba(0,255,136,0.4); }
-
-  @keyframes slideIn {
-    to { opacity: 1; transform: translateX(0); }
-  }
-
-  .step-header {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 20px 24px;
-    cursor: none;
-    background: var(--bg2);
-    transition: background 0.3s;
-  }
-  .step:hover .step-header { background: var(--bg3); }
-
-  .step-num {
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--bg);
-    background: var(--green);
-    width: 26px; height: 26px;
-    border-radius: 4px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    letter-spacing: 0;
-  }
-  .step-name {
-    font-size: 15px;
-    font-weight: 500;
-    color: #fff;
-    flex: 1;
-  }
-  .step-tag {
-    font-size: 11px;
-    color: var(--text-dim);
-    border: 1px solid var(--border);
-    padding: 3px 10px;
-    border-radius: 999px;
-  }
-
-  .step-body {
-    padding: 0 24px 0;
-    max-height: 0;
-    overflow: hidden;
-    transition: max-height 0.4s cubic-bezier(0.4,0,0.2,1), padding 0.3s;
-    font-size: 13px;
-    color: var(--text-dim);
-    line-height: 1.9;
-    background: var(--bg2);
-  }
-  .step.open .step-body {
-    max-height: 600px;
-    padding: 0 24px 20px;
-  }
-
-  /* ── BROWSER GRID ── */
-  .browser-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-    gap: 12px;
-    margin: 20px 0;
-  }
-  .browser-card {
-    border: 1px solid var(--border);
+    background: var(--card);
+    border: 2px solid var(--ink);
     border-radius: 6px;
-    padding: 16px;
-    text-decoration: none;
-    color: var(--text);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    transition: border-color 0.3s, transform 0.3s, box-shadow 0.3s, background 0.3s;
-    background: var(--bg2);
-    position: relative;
-    overflow: hidden;
+    padding: 26px 26px 24px 52px;
+    box-shadow: 10px 12px 0 -2px var(--rule);
   }
-  .browser-card::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: radial-gradient(circle at 50% 0%, rgba(0,255,136,0.06), transparent 70%);
-    opacity: 0;
-    transition: opacity 0.3s;
+  /* timing marks a scanner reads down the edge of an OMR sheet */
+  .sheet::before {
+    content: ""; position: absolute; left: 14px; top: 26px; bottom: 26px; width: 14px;
+    background: repeating-linear-gradient(to bottom, var(--graphite) 0 6px, transparent 6px 22px);
   }
-  .browser-card:hover {
-    border-color: var(--green);
-    transform: translateY(-4px);
-    box-shadow: 0 12px 40px rgba(0,0,0,0.4), 0 0 20px rgba(0,255,136,0.1);
+  .sheet-top {
+    display: grid; grid-template-columns: 1fr auto; gap: 12px 20px;
+    padding-bottom: 16px; border-bottom: 1.5px solid var(--ink); margin-bottom: 14px;
   }
-  .browser-card:hover::before { opacity: 1; }
-  .browser-icon { font-size: 22px; }
-  .browser-name { font-size: 12px; font-weight: 500; color: #fff; }
-  .browser-note { font-size: 11px; color: var(--text-dim); }
+  .sheet-title { font: 700 24px/1 var(--display); color: var(--ink); margin: 0; }
+  .sheet-hint { font-size: 14px; color: var(--graphite-soft); margin: 6px 0 0; }
+  .field { border: 1.5px solid var(--rule); border-radius: 4px; padding: 4px 10px 2px; min-width: 96px; align-self: start; }
+  .field small { display: block; font-size: 12px; color: var(--ink); line-height: 1.2; }
+  .pencil { font: 600 28px/1.05 var(--hand); color: var(--graphite); }
 
-  /* ── DIVIDER ── */
-  .divider {
-    height: 1px;
-    background: linear-gradient(90deg, transparent, var(--border), transparent);
-    margin: 64px 0;
-  }
+  .sheet fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+  .sheet legend { font: 700 17px/1 var(--display); color: var(--ink); padding: 0; margin-bottom: 6px; }
 
-  /* ── FEATURE CARDS ── */
-  .feature-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 16px;
-    margin-bottom: 60px;
+  .q {
+    display: grid; grid-template-columns: 26px 28px 1fr auto; align-items: center; gap: 10px;
+    padding: 9px 4px; border-bottom: 1px dashed var(--rule); cursor: pointer;
   }
-  .feature-card {
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 24px 20px;
-    opacity: 0;
-    transition: transform 0.3s, box-shadow 0.3s, border-color 0.3s;
-  }
-  .feature-card.visible { animation: fadeUp 0.5s forwards; }
-  .feature-card:hover {
-    transform: translateY(-3px);
-    box-shadow: 0 8px 30px rgba(0,0,0,0.3), 0 0 15px rgba(0,255,136,0.08);
-    border-color: rgba(0,255,136,0.3);
-  }
-  .feature-icon {
-    width: 36px; height: 36px;
-    background: var(--green-glow);
-    border: 1px solid rgba(0,255,136,0.3);
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 16px;
-    margin-bottom: 14px;
-  }
-  .feature-title { font-size: 13px; font-weight: 500; color: #fff; margin-bottom: 6px; }
-  .feature-desc { font-size: 12px; color: var(--text-dim); line-height: 1.7; }
+  .q:last-of-type { border-bottom: 0; }
+  .q-no { font: 500 15px/1 var(--display); color: var(--ink); text-align: right; }
+  .q-title { font-weight: 500; line-height: 1.25; }
+  .q-size { font-size: 14px; color: var(--graphite-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-  /* ── WARNING ── */
-  .warning {
-    border: 1px solid rgba(255,68,85,0.3);
-    border-left: 3px solid var(--red);
-    border-radius: 6px;
-    padding: 16px 20px;
-    background: rgba(255,68,85,0.04);
-    font-size: 12px;
-    color: var(--text-dim);
-    line-height: 1.8;
-    margin-top: 60px;
+  /* bubbles: real inputs, drawn as OMR circles, filled with pencil when picked */
+  .bubble-input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .bubble {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 1.5px solid var(--ink); background: #fff;
+    display: inline-grid; place-items: center;
+    font: 600 12px/1 var(--display); color: var(--ink);
+    transition: background-color .18s, border-color .18s, color .18s;
   }
-  .warning strong { color: var(--red); font-weight: 500; }
+  .bubble-input:checked + .bubble {
+    color: transparent; border-color: var(--graphite);
+    background: radial-gradient(circle at 35% 30%, #55575f 0 18%, var(--graphite) 60%);
+  }
+  .bubble-input:focus-visible + .bubble { outline: 3px solid var(--ink); outline-offset: 2px; }
+  .q:hover .bubble { border-width: 2px; }
 
-  /* ── FOOTER ── */
-  footer {
-    border-top: 1px solid var(--border);
-    padding: 32px 0 0;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 11px;
-    color: var(--text-dim);
-    flex-wrap: wrap;
-    gap: 8px;
+  .sheet-opts {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 18px;
+    margin: 16px 0 18px; padding-top: 14px; border-top: 1.5px solid var(--ink);
   }
-  footer a { color: var(--green); text-decoration: none; }
+  .opt { display: flex; align-items: center; gap: 10px; padding: 4px 0; cursor: pointer; font-weight: 500; }
+  .opt span:last-child small { display: block; font-weight: 400; font-size: 13px; color: var(--graphite-soft); line-height: 1.2; }
 
-  /* ── SCROLL INDICATOR ── */
-  .scroll-progress {
-    position: fixed;
-    top: 0; left: 0;
-    height: 2px;
-    background: var(--green);
-    z-index: 9000;
-    transition: width 0.1s;
-    box-shadow: 0 0 8px var(--green);
-  }
+  .sheet-go { width: 100%; }
+  .sheet-go[disabled] { opacity: .5; cursor: not-allowed; }
+  .sheet-meter { height: 6px; border-radius: 3px; background: var(--rule); overflow: hidden; margin-top: 14px; }
+  .sheet-meter i { display: block; height: 100%; width: 0; background: var(--graphite); transition: width .3s ease; }
+  .receipt { margin-top: 12px; min-height: 48px; font-size: 15px; color: var(--graphite-soft); }
+  .receipt strong { color: var(--ok); font-weight: 600; }
+  .receipt ul { list-style: none; margin: 4px 0 0; padding: 0; }
+  .receipt li { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
+  .receipt li span:last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-  /* ── FLOATING NAV DOT ── */
-  .nav-dots {
-    position: fixed;
-    right: 24px;
-    top: 50%;
-    transform: translateY(-50%);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    z-index: 500;
-  }
-  .nav-dot {
-    width: 6px; height: 6px;
-    border-radius: 50%;
-    background: var(--text-dim);
-    transition: background 0.3s, transform 0.3s, box-shadow 0.3s;
-    cursor: none;
-  }
-  .nav-dot.active {
-    background: var(--green);
-    transform: scale(1.5);
-    box-shadow: 0 0 8px var(--green);
-  }
+  /* Sections ---------------------------------------------------------------- */
+  section { padding: clamp(56px, 8vw, 96px) 0; border-top: 1.5px solid var(--rule); }
+  .section-head { display: grid; grid-template-columns: minmax(0, 360px) minmax(0, 1fr); gap: 24px 64px; align-items: end; margin-bottom: 44px; }
+  .section-head p { margin: 0; color: var(--graphite-soft); }
 
-  @keyframes fadeUp {
-    from { opacity: 0; transform: translateY(20px); }
-    to { opacity: 1; transform: translateY(0); }
+  /* Install: a real sequence, so it's numbered */
+  .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; counter-reset: step; }
+  .step { counter-increment: step; position: relative; padding-top: 72px; }
+  .step::before {
+    content: counter(step);
+    position: absolute; top: 0; left: 0;
+    width: 52px; height: 52px; border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--graphite); color: #fff;
+    font: 800 26px/1 var(--display);
   }
+  .step::after { content: ""; position: absolute; top: 26px; left: 64px; right: -16px; border-top: 1.5px dashed var(--rule); }
+  .step:last-child::after { display: none; }
+  .step h3 { margin-bottom: 10px; }
+  .step p { font-size: 17px; }
+  .browsers { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 6px; font-size: 16px; }
+  .browsers a { font-weight: 500; }
+  .tip { font-size: 15px; color: var(--graphite-soft); border-left: 3px solid var(--rule); padding-left: 12px; margin-top: 14px; }
 
-  /* ── TYPED TEXT ── */
-  .typed-word {
-    border-right: 2px solid var(--green);
-    padding-right: 2px;
-    animation: blink 0.8s step-end infinite;
-  }
+  /* Features: the four things version 2.0 adds */
+  .features { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; border-top: 1.5px solid var(--graphite); }
+  .feature { padding: 28px 32px 30px 0; border-bottom: 1px solid var(--rule); display: grid; grid-template-columns: 44px 1fr; gap: 18px; }
+  .feature:nth-child(even) { padding-left: 32px; padding-right: 0; border-left: 1px solid var(--rule); }
+  .feature svg { width: 40px; height: 40px; color: var(--ink); }
+  .feature h3 { margin-bottom: 8px; }
+  .feature p { margin: 0; font-size: 17px; }
 
-  /* ── CORNER DECORATIONS ── */
-  .corner-tl, .corner-br {
-    position: absolute;
-    width: 20px; height: 20px;
-  }
-  .corner-tl {
-    top: -1px; left: -1px;
-    border-top: 2px solid var(--green);
-    border-left: 2px solid var(--green);
-  }
-  .corner-br {
-    bottom: -1px; right: -1px;
-    border-bottom: 2px solid var(--green);
-    border-right: 2px solid var(--green);
-  }
+  /* Quality comparison */
+  .compare { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--card); border: 2px solid var(--ink); border-radius: 6px; overflow: hidden; font-size: 17px; }
+  .compare th, .compare td { text-align: left; padding: 16px 20px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  .compare thead th { font: 700 22px/1.1 var(--display); color: var(--ink-deep); background: #fff; border-bottom: 1.5px solid var(--ink); }
+  .compare thead th small { display: block; font: 400 15px/1.3 var(--body); color: var(--graphite-soft); margin-top: 4px; }
+  .compare tbody th { font-weight: 600; color: var(--graphite); width: 24%; }
+  .compare tbody tr:last-child > * { border-bottom: 0; }
+  .compare-note { margin-top: 16px; font-size: 15px; color: var(--graphite-soft); max-width: 80ch; }
+  .table-scroll { overflow-x: auto; }
 
-  .has-corners { position: relative; }
+  /* FAQ */
+  .faq { max-width: 820px; }
+  .faq details { border-bottom: 1px solid var(--rule); }
+  .faq details:first-child { border-top: 1.5px solid var(--graphite); }
+  .faq summary {
+    list-style: none; cursor: pointer; padding: 20px 44px 20px 0; position: relative;
+    font: 700 24px/1.15 var(--display); color: var(--ink-deep);
+  }
+  .faq summary::-webkit-details-marker { display: none; }
+  .faq summary::after {
+    content: ""; position: absolute; right: 4px; top: 50%; width: 22px; height: 22px; margin-top: -11px;
+    border-radius: 50%; border: 1.5px solid var(--ink); background: #fff;
+    transition: background-color .18s, border-color .18s;
+  }
+  .faq details[open] summary::after { background: var(--graphite); border-color: var(--graphite); }
+  .faq details p { padding-bottom: 8px; font-size: 17px; }
+
+  /* Footer */
+  footer { border-top: 1.5px solid var(--rule); padding: 36px 0 56px; font-size: 15px; color: var(--graphite-soft); }
+  .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 32px; }
+  .foot p { margin: 0; max-width: 60ch; }
+  .foot nav { display: flex; gap: 20px; }
+
+  /* Responsive ----------------------------------------------------------- */
+  @media (max-width: 960px) {
+    .hero { grid-template-columns: 1fr; }
+    .hero-lede { max-width: 46ch; }
+    .section-head { grid-template-columns: 1fr; }
+    .steps { grid-template-columns: 1fr; gap: 36px; }
+    .step { padding-top: 0; padding-left: 72px; min-height: 52px; }
+    .step::after { display: none; }
+  }
+  @media (max-width: 720px) {
+    body { font-size: 17px; }
+    .top-links .hide-sm { display: none; }
+    .features { grid-template-columns: 1fr; }
+    .feature, .feature:nth-child(even) { padding: 24px 0; border-left: 0; }
+    .sheet { padding: 20px 16px 20px 40px; box-shadow: 6px 8px 0 -2px var(--rule); }
+    .sheet::before { left: 12px; width: 10px; }
+    .sheet-opts { grid-template-columns: 1fr; gap: 10px; }
+    .q { grid-template-columns: 20px 26px 1fr; }
+    .q-size { grid-column: 3; margin-top: -6px; }
+    .compare th, .compare td { padding: 12px 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
 </style>
 </head>
 <body>
 
-<canvas id="bg-canvas"></canvas>
-<div id="cursor"></div>
-<div id="cursor-ring"></div>
-<div class="scroll-progress" id="scroll-progress"></div>
+<header class="wrap top">
+  <a class="brand" href="#">
+    <svg class="brand-mark" viewBox="0 0 30 30" aria-hidden="true">
+      <circle cx="15" cy="15" r="13.5" fill="none" stroke="#c2255c" stroke-width="2"/>
+      <circle cx="15" cy="15" r="8" fill="#2a2b30"/>
+    </svg>
+    SelfStudys Downloader
+  </a>
+  <nav class="top-links" aria-label="Page">
+    <a class="hide-sm" href="#install">Install</a>
+    <a class="hide-sm" href="#quality">HD or Normal</a>
+    <a href="https://github.com/sam15x7/selfstudys-downloader">GitHub</a>
+  </nav>
+</header>
 
-<nav class="nav-dots" id="nav-dots">
-  <div class="nav-dot active" data-section="hero"></div>
-  <div class="nav-dot" data-section="install"></div>
-  <div class="nav-dot" data-section="steps"></div>
-  <div class="nav-dot" data-section="features"></div>
-</nav>
-
-<div class="wrapper">
-
-  <!-- HERO -->
-  <section class="hero" id="hero">
-    <div class="badge">userscript · tampermonkey · v2.0</div>
-
-    <h1 class="hero-title">SelfStudys<br><span class="glitch" data-text="PDF Unlocker">PDF Unlocker</span></h1>
-
-    <p class="hero-sub">
-      selfstudys.com locks your papers behind Adobe Embed and Flipbook viewers.<br>
-      This script <strong>picks the lock</strong> — extracts the real file, names it correctly, and drops a one-click download button right on your screen.
-    </p>
-
-    <div class="hero-cta">
-      <a href="https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js" class="btn-primary has-corners">
-        <div class="corner-tl"></div>
-        <div class="corner-br"></div>
-        → INSTALL SCRIPT
-      </a>
-      <a href="https://www.selfstudys.com/" class="btn-ghost">View Demo ↗</a>
+<main>
+  <div class="wrap hero">
+    <div>
+      <h1><span class="line">Fill the bubbles.</span><span class="line">Get the papers.</span></h1>
+      <p class="hero-lede">A free browser script for selfstudys.com. Save the paper you're reading, or tick a whole chapter list and get every PDF in one go, correctly named.</p>
+      <div class="hero-actions">
+        <a class="btn btn-solid" href="https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          Install the script
+        </a>
+        <a class="btn btn-line" href="#install">How to set it up</a>
+      </div>
+      <p class="hero-note">Version 2.0. Needs the free Tampermonkey extension. Works on desktop and Firefox for Android.</p>
     </div>
 
-    <div class="terminal">
-      <div class="terminal-header">
-        <span class="dot dot-r"></span>
-        <span class="dot dot-y"></span>
-        <span class="dot dot-g"></span>
-        <span class="terminal-title">selfstudys-downloader.user.js — bash</span>
+    <form class="sheet" id="demo" aria-describedby="demo-hint">
+      <div class="sheet-top">
+        <div>
+          <p class="sheet-title">Answer sheet</p>
+          <p class="sheet-hint" id="demo-hint">Try it here. This preview doesn't download anything.</p>
+        </div>
+        <div class="field"><small>Papers ticked</small><span class="pencil" id="demo-count">2</span></div>
       </div>
-      <div class="terminal-body" id="terminal-body">
-        <div><span class="t-prompt">❯ </span><span class="t-cmd" id="typed-cmd"></span><span class="t-cursor" id="t-cursor"></span></div>
-      </div>
-    </div>
-  </section>
 
-  <!-- INSTALL -->
+      <fieldset>
+        <legend>Class 12 Maths</legend>
+        <label class="q"><span class="q-no">1</span><input class="bubble-input" type="checkbox" name="paper" value="0" checked><span class="bubble"></span><span class="q-title">Chapter 1: Relations and functions</span><span class="q-size">3.2 MB</span></label>
+        <label class="q"><span class="q-no">2</span><input class="bubble-input" type="checkbox" name="paper" value="1" checked><span class="bubble"></span><span class="q-title">Chapter 2: Inverse trigonometric functions</span><span class="q-size">2.6 MB</span></label>
+        <label class="q"><span class="q-no">3</span><input class="bubble-input" type="checkbox" name="paper" value="2"><span class="bubble"></span><span class="q-title">Chapter 3: Matrices</span><span class="q-size">4.1 MB</span></label>
+        <label class="q"><span class="q-no">4</span><input class="bubble-input" type="checkbox" name="paper" value="3"><span class="bubble"></span><span class="q-title">Sample paper 2025 with solutions</span><span class="q-size">8.9 MB</span></label>
+      </fieldset>
+
+      <div class="sheet-opts">
+        <fieldset>
+          <legend>Quality</legend>
+          <label class="opt"><input class="bubble-input" type="radio" name="quality" value="hd" checked><span class="bubble">A</span><span>HD<small>The original file</small></span></label>
+          <label class="opt"><input class="bubble-input" type="radio" name="quality" value="normal"><span class="bubble">B</span><span>Normal<small>Smaller copy</small></span></label>
+        </fieldset>
+        <fieldset>
+          <legend>Save as</legend>
+          <label class="opt"><input class="bubble-input" type="radio" name="save" value="zip" checked><span class="bubble">A</span><span>ZIP<small>One archive</small></span></label>
+          <label class="opt"><input class="bubble-input" type="radio" name="save" value="files"><span class="bubble">B</span><span>Files<small>Separate PDFs</small></span></label>
+        </fieldset>
+      </div>
+
+      <button class="btn btn-solid sheet-go" type="submit" id="demo-go">Download 2 files as ZIP</button>
+      <div class="sheet-meter" aria-hidden="true"><i id="demo-meter"></i></div>
+      <div class="receipt" id="demo-receipt" aria-live="polite"></div>
+    </form>
+  </div>
+
   <section id="install">
-    <div class="section-label">// step 0</div>
-    <h2 class="section-title">30-second<br>install.</h2>
-
-    <div class="browser-grid">
-      <a href="https://chrome.google.com/webstore/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo" class="browser-card">
-        <div class="browser-icon">🌐</div>
-        <div class="browser-name">Chrome / Brave / Edge</div>
-        <div class="browser-note">Install Tampermonkey →</div>
-      </a>
-      <a href="https://addons.mozilla.org/en-US/firefox/addon/tampermonkey/" class="browser-card">
-        <div class="browser-icon">🦊</div>
-        <div class="browser-name">Firefox</div>
-        <div class="browser-note">Install Tampermonkey →</div>
-      </a>
-      <a href="https://apps.apple.com/us/app/tampermonkey/id1482490089" class="browser-card">
-        <div class="browser-icon">🍎</div>
-        <div class="browser-name">Safari</div>
-        <div class="browser-note">Install Tampermonkey →</div>
-      </a>
-      <a href="https://play.google.com/store/apps/details?id=com.kiwibrowser.browser" class="browser-card">
-        <div class="browser-icon">📱</div>
-        <div class="browser-name">Android</div>
-        <div class="browser-note">Kiwi Browser + Chrome link →</div>
-      </a>
+    <div class="wrap">
+      <div class="section-head">
+        <h2>Set it up in about a minute</h2>
+        <p>You only do this once. After that, the download buttons appear by themselves on every selfstudys.com page.</p>
+      </div>
+      <ol class="steps">
+        <li class="step">
+          <h3>Add Tampermonkey to your browser</h3>
+          <p>Tampermonkey is a free extension that runs small scripts like this one.</p>
+          <ul class="browsers">
+            <li><a href="https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo">Chrome or Brave</a></li>
+            <li><a href="https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd">Microsoft Edge</a></li>
+            <li><a href="https://addons.mozilla.org/firefox/addon/tampermonkey/">Firefox, including Firefox for Android</a></li>
+            <li><a href="https://apps.apple.com/app/tampermonkey/id1482490089">Safari on Mac</a></li>
+          </ul>
+          <p class="tip">On Chrome and Edge, open the extension's details page and turn on <em>Allow user scripts</em>, or the script won't run.</p>
+        </li>
+        <li class="step">
+          <h3>Install the script</h3>
+          <p>Press <a href="https://raw.githubusercontent.com/sam15x7/selfstudys-downloader/main/selfstudys-downloader.user.js">Install the script</a>. Tampermonkey opens a new tab showing what it does. Press <em>Install</em> there.</p>
+          <p>Updates arrive automatically when a new version is published.</p>
+        </li>
+        <li class="step">
+          <h3>Open selfstudys.com</h3>
+          <p>On a paper, press <strong>Download</strong> in the bottom-right corner to save it.</p>
+          <p>On a page that lists papers, press <strong>Select multiple</strong>. A checkbox appears next to each paper. Tick the ones you want, pick the quality and how to save them, then press Download.</p>
+        </li>
+      </ol>
     </div>
   </section>
 
-  <div class="divider"></div>
-
-  <!-- STEPS -->
-  <section id="steps">
-    <div class="section-label">// steps 1–3</div>
-    <h2 class="section-title">Use it.</h2>
-
-    <div class="steps" id="steps-list">
-      <div class="step" id="step1" onclick="toggleStep(this)">
-        <div class="step-header">
-          <div class="step-num">01</div>
-          <div class="step-name">Install Tampermonkey</div>
-          <div class="step-tag">browser extension</div>
-        </div>
-        <div class="step-body">
-          Tampermonkey is the industry-standard extension for running custom scripts in your browser. It's open-source, trusted by 10M+ developers, and available on every major browser. Pick your browser from the grid above and click install. Takes 15 seconds.
-        </div>
-      </div>
-
-      <div class="step" id="step2" onclick="toggleStep(this)">
-        <div class="step-header">
-          <div class="step-num">02</div>
-          <div class="step-name">Install the Script</div>
-          <div class="step-tag">one-click</div>
-        </div>
-        <div class="step-body">
-          Click the big <strong style="color:var(--green)">→ INSTALL SCRIPT</strong> button at the top of this page. Tampermonkey intercepts the .user.js file and opens its install dashboard automatically. Hit the green <em>Install</em> button inside that tab. Done — the script is live.
-        </div>
-      </div>
-
-      <div class="step" id="step3" onclick="toggleStep(this)">
-        <div class="step-header">
-          <div class="step-num">03</div>
-          <div class="step-name">Go Get Your Papers</div>
-          <div class="step-tag">profit</div>
-        </div>
-        <div class="step-body">
-          Open any paper on <a href="https://www.selfstudys.com/" style="color:var(--green)">selfstudys.com</a>. Look at the bottom-right corner of your screen — there's a frosted-glass animated dock waiting for you. Hit <strong style="color:var(--green)">Download</strong>. The PDF saves instantly with the correct title. No renaming. No copy-pasting URLs. No nonsense.
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <div class="divider"></div>
-
-  <!-- FEATURES -->
   <section id="features">
-    <div class="section-label">// under the hood</div>
-    <h2 class="section-title">What it<br>actually does.</h2>
-
-    <div class="feature-grid">
-      <div class="feature-card">
-        <div class="feature-icon">⚡</div>
-        <div class="feature-title">Viewer Bypass</div>
-        <div class="feature-desc">Surgically extracts the real PDF URL hidden beneath Adobe Embed and Flipbook wrappers. No iframes, no nonsense.</div>
+    <div class="wrap">
+      <div class="section-head">
+        <h2>What's new in 2.0</h2>
+        <p>The single Download button still works the way it always has. Everything below is new.</p>
       </div>
-      <div class="feature-card">
-        <div class="feature-icon">🏷</div>
-        <div class="feature-title">Auto-Naming</div>
-        <div class="feature-desc">Reads the page title and names the file correctly so your Downloads folder stays sane. Every. Single. Time.</div>
+      <div class="features">
+        <div class="feature">
+          <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="6" width="9" height="9" rx="2"/><path d="m6.5 10.5 2 2 3.5-4"/><rect x="4" y="25" width="9" height="9" rx="2"/><path d="m6.5 29.5 2 2 3.5-4"/><path d="M19 10.5h17M19 29.5h17"/></svg>
+          <div>
+            <h3>Tick papers right on the page</h3>
+            <p>Select multiple adds a checkbox next to every paper link. The same list sits in a panel with a filter box and a select-all, so you can grab a whole chapter list in two clicks.</p>
+          </div>
+        </div>
+        <div class="feature">
+          <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 4h15l7 7v25H9z"/><path d="M24 4v7h7"/><path d="M18 4v4h3v4h-3v4h3v4h-3"/><rect x="16" y="24" width="7" height="6" rx="1.5"/></svg>
+          <div>
+            <h3>One ZIP or separate files</h3>
+            <p>Get everything in a single archive named after the page you're on, or let each PDF save on its own. The script remembers your choice.</p>
+          </div>
+        </div>
+        <div class="feature">
+          <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="9" width="32" height="22" rx="3"/><path d="M11 16v8M11 20h5M16 16v8M22 16v8h3a4 4 0 0 0 0-8z"/></svg>
+          <div>
+            <h3>HD or Normal quality</h3>
+            <p>HD saves the original file. Normal makes a lighter copy for phones and slow connections. It also applies to the single Download button.</p>
+          </div>
+        </div>
+        <div class="feature">
+          <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="20" cy="20" r="15"/><path d="M20 11v9l6 4"/></svg>
+          <div>
+            <h3>Progress you can follow</h3>
+            <p>Each paper shows where it's up to and how much smaller it got. You can cancel at any time. If one fails, it stays ticked so you can retry just that one.</p>
+          </div>
+        </div>
       </div>
-      <div class="feature-card">
-        <div class="feature-icon">🎨</div>
-        <div class="feature-title">Frosted Dock UI</div>
-        <div class="feature-desc">Injects a minimal, animated download dock directly on the page. Doesn't touch or break any existing UI element.</div>
-      </div>
-      <div class="feature-card">
-        <div class="feature-icon">🔒</div>
-        <div class="feature-title">Zero Telemetry</div>
-        <div class="feature-desc">Runs 100% client-side. No servers, no tracking, no requests outside selfstudys.com. Your data stays yours.</div>
-      </div>
-    </div>
-
-    <div class="warning">
-      <strong>Note —</strong> this script is built for personal, educational use. Redistribution of downloaded content or commercial use isn't cool. Don't be that person.
     </div>
   </section>
 
-  <footer>
-    <span>Built with obsessive attention to detail.</span>
-    <span>
-      <a href="https://github.com/sam15x7/selfstudys-downloader">github.com/sam15x7</a> · MIT License
-    </span>
-  </footer>
+  <section id="quality">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>HD or Normal?</h2>
+        <p>Choose HD to print, or if you'll want to zoom in on small diagrams. Choose Normal to save space and data.</p>
+      </div>
+      <div class="table-scroll">
+        <table class="compare">
+          <thead>
+            <tr>
+              <td></td>
+              <th scope="col">HD<small>The original file, untouched</small></th>
+              <th scope="col">Normal<small>A copy rebuilt at about 100 DPI</small></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">File size</th><td>As big as the original</td><td>Often several times smaller for scanned papers. In testing, a 3-page scan went from 9.8 MB to 0.8 MB.</td></tr>
+            <tr><th scope="row">Sharpness</th><td>Full detail at any zoom</td><td>Clear on a phone or laptop screen. Fine print gets soft if you zoom in a lot.</td></tr>
+            <tr><th scope="row">Copy and search text</th><td>Yes, if the original allows it</td><td>No. Each page becomes an image.</td></tr>
+            <tr><th scope="row">Speed</th><td>As fast as your connection</td><td>A few extra seconds per paper while pages are redrawn</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare-note">If a Normal copy would come out bigger than the original, which can happen with text-only PDFs, the script keeps the original instead and tells you.</p>
+    </div>
+  </section>
 
-</div>
+  <section id="faq">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>Questions</h2>
+      </div>
+      <div class="faq">
+        <details>
+          <summary>I don't see the buttons on selfstudys.com</summary>
+          <p>Check that Tampermonkey is switched on and the script is enabled in its dashboard. On Chrome and Edge, also turn on <em>Allow user scripts</em> on the extension's details page. Then reload the page.</p>
+        </details>
+        <details>
+          <summary>My browser only saved the first file</summary>
+          <p>When you pick Files, your browser may ask whether selfstudys.com can download several files. Allow it, or switch Save as to ZIP so everything arrives as one download.</p>
+        </details>
+        <details>
+          <summary>A paper says "No PDF on that page"</summary>
+          <p>Some links in a list lead to other list pages rather than to a paper. Open that link and use Select multiple there.</p>
+        </details>
+        <details>
+          <summary>Does the script send my data anywhere?</summary>
+          <p>No. It runs in your browser and only talks to selfstudys.com and the servers its PDFs are stored on. The ZIP and the Normal copies are made on your own device.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <p>For personal study only. Please don't re-upload or sell what you download. Not affiliated with selfstudys.com.</p>
+    <nav aria-label="Elsewhere">
+      <a href="https://github.com/sam15x7/selfstudys-downloader">Source on GitHub</a>
+      <a href="https://github.com/sam15x7">Made by Samihan</a>
+    </nav>
+  </div>
+</footer>
 
 <script>
-  // ── CURSOR
-  const cursor = document.getElementById('cursor');
-  const ring = document.getElementById('cursor-ring');
-  let mx = 0, my = 0, rx = 0, ry = 0;
-  document.addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
-  function animCursor() {
-    cursor.style.left = mx + 'px'; cursor.style.top = my + 'px';
-    rx += (mx - rx) * 0.12; ry += (my - ry) * 0.12;
-    ring.style.left = rx + 'px'; ring.style.top = ry + 'px';
-    requestAnimationFrame(animCursor);
-  }
-  animCursor();
+  // Interactive answer-sheet preview. Nothing is downloaded.
+  (function () {
+    const form = document.getElementById('demo');
+    const go = document.getElementById('demo-go');
+    const count = document.getElementById('demo-count');
+    const meter = document.getElementById('demo-meter');
+    const receipt = document.getElementById('demo-receipt');
+    const papers = [
+      { name: 'Chapter 1 Relations and functions.pdf', mb: 3.2 },
+      { name: 'Chapter 2 Inverse trigonometric functions.pdf', mb: 2.6 },
+      { name: 'Chapter 3 Matrices.pdf', mb: 4.1 },
+      { name: 'Sample paper 2025 with solutions.pdf', mb: 8.9 }
+    ];
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let running = false;
 
-  // ── SCROLL PROGRESS
-  window.addEventListener('scroll', () => {
-    const pct = window.scrollY / (document.body.scrollHeight - window.innerHeight) * 100;
-    document.getElementById('scroll-progress').style.width = pct + '%';
-  });
+    const picked = () => [...form.querySelectorAll('input[name="paper"]:checked')].map(i => papers[+i.value]);
+    const value = (name) => form.querySelector(`input[name="${name}"]:checked`).value;
+    const size = (mb) => mb < 1 ? Math.round(mb * 1024) + ' KB' : mb.toFixed(1) + ' MB';
 
-  // ── CANVAS PARTICLES
-  const canvas = document.getElementById('bg-canvas');
-  const ctx = canvas.getContext('2d');
-  let W, H, particles = [];
-  function resize() {
-    W = canvas.width = window.innerWidth;
-    H = canvas.height = window.innerHeight;
-  }
-  resize();
-  window.addEventListener('resize', resize);
-
-  function mkParticle() {
-    return {
-      x: Math.random() * W, y: Math.random() * H,
-      vx: (Math.random() - 0.5) * 0.3, vy: (Math.random() - 0.5) * 0.3,
-      r: Math.random() * 1.5 + 0.3,
-      a: Math.random() * 0.5 + 0.1
-    };
-  }
-  for (let i = 0; i < 90; i++) particles.push(mkParticle());
-
-  function drawParticles() {
-    ctx.clearRect(0, 0, W, H);
-    particles.forEach(p => {
-      p.x += p.vx; p.y += p.vy;
-      if (p.x < 0) p.x = W; if (p.x > W) p.x = 0;
-      if (p.y < 0) p.y = H; if (p.y > H) p.y = 0;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(0,255,136,${p.a})`;
-      ctx.fill();
-    });
-    // connect close particles
-    for (let i = 0; i < particles.length; i++) {
-      for (let j = i + 1; j < particles.length; j++) {
-        const dx = particles[i].x - particles[j].x;
-        const dy = particles[i].y - particles[j].y;
-        const d = Math.sqrt(dx*dx + dy*dy);
-        if (d < 90) {
-          ctx.beginPath();
-          ctx.moveTo(particles[i].x, particles[i].y);
-          ctx.lineTo(particles[j].x, particles[j].y);
-          ctx.strokeStyle = `rgba(0,255,136,${0.08 * (1 - d/90)})`;
-          ctx.lineWidth = 0.5;
-          ctx.stroke();
-        }
-      }
+    function refresh() {
+      const n = picked().length;
+      count.textContent = n;
+      const noun = n === 1 ? 'file' : 'files';
+      go.textContent = !n ? 'Tick at least one paper'
+        : value('save') === 'zip' ? `Download ${n} ${noun} as ZIP` : `Download ${n} ${noun}`;
+      go.disabled = running || !n;
     }
-    requestAnimationFrame(drawParticles);
-  }
-  drawParticles();
 
-  // ── TERMINAL TYPING
-  const lines = [
-    { cmd: 'curl -s selfstudys.com/paper/jee-2024 | grep "pdf-url"', delay: 0 },
-    { out: '  → Adobe Embed detected. Bypassing...', type: 'comment', delay: 1200 },
-    { out: '  ✓ Real URL extracted: /assets/papers/jee-mains-2024-set-a.pdf', type: 'success', delay: 2200 },
-    { out: '  ✓ Downloading as: JEE-Mains-2024-Set-A.pdf', type: 'success', delay: 3000 },
-    { out: '  ✓ Done. 3.2 MB saved.', type: 'success', delay: 3700 },
-  ];
-
-  const termBody = document.getElementById('terminal-body');
-  const typedEl = document.getElementById('typed-cmd');
-  const tCursor = document.getElementById('t-cursor');
-
-  function typeText(el, text, cb) {
-    let i = 0;
-    const iv = setInterval(() => {
-      el.textContent += text[i++];
-      if (i >= text.length) { clearInterval(iv); if (cb) cb(); }
-    }, 35);
-  }
-
-  setTimeout(() => {
-    typeText(typedEl, lines[0].cmd, () => {
-      tCursor.style.display = 'none';
-      lines.slice(1).forEach(line => {
-        setTimeout(() => {
-          const d = document.createElement('div');
-          if (line.type === 'comment') d.innerHTML = `<span class="t-comment">${line.out}</span>`;
-          else if (line.type === 'success') d.innerHTML = `<span class="t-success">${line.out}</span>`;
-          else d.textContent = line.out;
-          termBody.appendChild(d);
-        }, line.delay);
-      });
-      setTimeout(() => {
-        const d = document.createElement('div');
-        d.innerHTML = `<span class="t-prompt">❯ </span><span class="t-cursor"></span>`;
-        termBody.appendChild(d);
-      }, 4200);
+    form.addEventListener('change', () => {
+      if (!running) { receipt.textContent = ''; meter.style.width = '0'; }
+      refresh();
     });
-  }, 1600);
 
-  // ── STEP ACCORDION
-  function toggleStep(el) {
-    const isOpen = el.classList.contains('open');
-    document.querySelectorAll('.step').forEach(s => s.classList.remove('open'));
-    if (!isOpen) el.classList.add('open');
-  }
-
-  // ── INTERSECTION OBSERVER
-  const observer = new IntersectionObserver(entries => {
-    entries.forEach((e, i) => {
-      if (e.isIntersecting) {
-        setTimeout(() => e.target.classList.add('visible'), i * 80);
-        observer.unobserve(e.target);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const list = picked();
+      if (!list.length || running) return;
+      running = true;
+      const normal = value('quality') === 'normal';
+      const zip = value('save') === 'zip';
+      go.textContent = 'Working…';
+      go.disabled = true;
+      receipt.textContent = '';
+      const out = [];
+      for (let i = 0; i < list.length; i++) {
+        receipt.textContent = (normal ? 'Compressing ' : 'Fetching ') + list[i].name;
+        await new Promise(r => setTimeout(r, reduce ? 0 : 520));
+        meter.style.width = ((i + 1) / list.length * 100) + '%';
+        out.push({ name: list[i].name, mb: normal ? list[i].mb * 0.18 : list[i].mb });
       }
+      const total = out.reduce((s, f) => s + f.mb, 0);
+      receipt.innerHTML = zip
+        ? `<strong>Saved</strong> one file in this preview:<ul><li><span>Class 12 Maths (${out.length} PDFs).zip</span><span>${size(total)}</span></li></ul>`
+        : `<strong>Saved</strong> ${out.length} file${out.length === 1 ? '' : 's'} in this preview:<ul>${out.map(f => `<li><span>${f.name}</span><span>${size(f.mb)}</span></li>`).join('')}</ul>`;
+      running = false;
+      refresh();
     });
-  }, { threshold: 0.15 });
 
-  document.querySelectorAll('.step, .feature-card').forEach(el => observer.observe(el));
-
-  // ── NAV DOTS
-  const sections = ['hero','install','steps','features'];
-  const navDots = document.querySelectorAll('.nav-dot');
-  const secObs = new IntersectionObserver(entries => {
-    entries.forEach(e => {
-      if (e.isIntersecting) {
-        const id = e.target.id;
-        navDots.forEach(d => d.classList.remove('active'));
-        const dot = document.querySelector(`.nav-dot[data-section="${id}"]`);
-        if (dot) dot.classList.add('active');
-      }
-    });
-  }, { threshold: 0.4 });
-  sections.forEach(s => { const el = document.getElementById(s); if(el) secObs.observe(el); });
+    refresh();
+  })();
 </script>
 </body>
 </html>
